@@ -1,16 +1,19 @@
 # ============================================================
 # core/model_manager.py — RAM-safe LM Studio model lifecycle
 #
-# Phase 3 — ensures only one LM Studio model is hot at a time.
+# Ensures only one LM Studio model is hot at a time.
 # Uses LM Studio REST API v0:
 #   GET  /api/v0/models            → list loaded models
 #   POST /api/v0/models/load       → load a model
 #   POST /api/v0/models/unload     → unload a model
+# Ollama models are lazy-loaded and do not participate in RAM groups.
 # ============================================================
 from __future__ import annotations
 
 import logging
 import time
+from collections import defaultdict
+from threading import Lock
 from typing import Optional
 
 import requests
@@ -30,13 +33,13 @@ log = logging.getLogger(__name__)
 # Module-level state — tracks what is currently loaded in LM Studio
 _active_lmstudio_path: Optional[str] = None
 
-
 # ── Low-level LM Studio API calls ─────────────────────────────
+
 
 def _headers() -> dict:
     return {
         "Authorization": f"Bearer {LM_STUDIO_API_KEY}",
-        "Content-Type":  "application/json",
+        "Content-Type": "application/json",
     }
 
 
@@ -95,6 +98,7 @@ def _unload_model(path: str) -> bool:
 
 # ── RAM group helpers ─────────────────────────────────────────
 
+
 def _group_of(profile_key: str) -> Optional[frozenset]:
     """Return the RAM group that owns this profile key, or None."""
     for group in LM_STUDIO_RAM_GROUPS:
@@ -108,14 +112,28 @@ def _conflicting_profiles(target_key: str) -> list[str]:
     target_group = _group_of(target_key)
     if target_group is None:
         return []
-    conflicts = []
+    conflicts: list[str] = []
     for group in LM_STUDIO_RAM_GROUPS:
         if group is not target_group:
             conflicts.extend(group)
     return conflicts
 
 
+# ── Event logger hook (optional) ─────────────────────────────
+
+try:
+    from core.event_logger import emit_model_switch
+
+    _EVENTS_OK = True
+except ImportError:
+    _EVENTS_OK = False
+
+    def emit_model_switch(**kw):
+        pass  # noqa
+
+
 # ── Public API ────────────────────────────────────────────────
+
 
 def eject_conflicting_models(target_profile_key: str) -> None:
     """
@@ -129,7 +147,7 @@ def eject_conflicting_models(target_profile_key: str) -> None:
         raise ConfigError(f"Unknown profile: {target_profile_key}")
 
     if target_profile.get("backend") != "lmstudio":
-        return  # Ollama models are independent — no conflict
+        return  # Ollama profiles do not participate in LM Studio RAM groups
 
     conflict_keys = _conflicting_profiles(target_profile_key)
     conflict_paths = {
@@ -148,15 +166,6 @@ def eject_conflicting_models(target_profile_key: str) -> None:
             time.sleep(1.0)  # give LM Studio time to release RAM
 
 
-# ── Phase 3: import at top of model_manager.py (add once) ────
-try:
-    from core.event_logger import emit_model_switch
-    _EVENTS_OK = True
-except ImportError:
-    _EVENTS_OK = False
-    def emit_model_switch(**kw): pass   # noqa
-
-
 def ensure_model_loaded(profile_key: str, *, retry: int = 2) -> bool:
     """
     Ensure the model for profile_key is loaded in its backend.
@@ -171,8 +180,9 @@ def ensure_model_loaded(profile_key: str, *, retry: int = 2) -> bool:
         raise ConfigError(f"Unknown profile: {profile_key}")
 
     backend = profile["backend"]
-    path    = profile["path"]
+    path = profile["path"]
 
+    # Ollama models: nothing to do, they load on first request.
     if backend == "ollama":
         log.debug("Ollama model %s — lazy-loaded on first call.", path)
         return True
@@ -186,8 +196,7 @@ def ensure_model_loaded(profile_key: str, *, retry: int = 2) -> bool:
 
     loaded = _loaded_model_paths()
     if path in loaded:
-        # ── Phase 3 INSERT A ──────────────────────────────────
-        # Model was already loaded by LM Studio but not tracked here.
+        # Model is already loaded in LM Studio but not tracked here.
         # Emit switch only if we're changing from a different model.
         if _EVENTS_OK and _active_lmstudio_path and _active_lmstudio_path != path:
             emit_model_switch(
@@ -195,14 +204,12 @@ def ensure_model_loaded(profile_key: str, *, retry: int = 2) -> bool:
                 to_model=path,
                 reason="ram_group_switch",
             )
-        # ── END INSERT A ──────────────────────────────────────
         _active_lmstudio_path = path
         return True
 
     for attempt in range(1, retry + 1):
         log.info("🔄 Loading model (attempt %d/%d): %s", attempt, retry, path)
         if _load_model(path):
-            # ── Phase 3 INSERT B ──────────────────────────────
             # Model was freshly loaded — always emit the switch event.
             if _EVENTS_OK:
                 emit_model_switch(
@@ -210,7 +217,6 @@ def ensure_model_loaded(profile_key: str, *, retry: int = 2) -> bool:
                     to_model=path,
                     reason="ram_group_switch",
                 )
-            # ── END INSERT B ──────────────────────────────────
             _active_lmstudio_path = path
             time.sleep(2.0)  # warm-up pause
             return True
@@ -220,16 +226,18 @@ def ensure_model_loaded(profile_key: str, *, retry: int = 2) -> bool:
     return False
 
 
-
 def current_lmstudio_model() -> Optional[str]:
     """Return the path of the currently active LM Studio model."""
     return _active_lmstudio_path
 
 
 def ram_status() -> dict:
-    """Return a snapshot of current RAM usage by loaded models."""
+    """
+    Return a snapshot of current RAM usage by loaded LM Studio models.
+    Uses MODEL_PROFILES[*]['ram_gb'] only for profiles with backend == 'lmstudio'.
+    """
     loaded = _loaded_model_paths()
-    total  = sum(
+    total = sum(
         MODEL_PROFILES[k]["ram_gb"]
         for k in MODEL_PROFILES
         if MODEL_PROFILES[k].get("backend") == "lmstudio"
@@ -237,19 +245,16 @@ def ram_status() -> dict:
     )
     return {
         "loaded_models": loaded,
-        "estimated_gb":  round(total, 2),
-        "active":        _active_lmstudio_path,
+        "estimated_gb": round(total, 2),
+        "active": _active_lmstudio_path,
     }
 
 
-# ══════════════════════════════════════════════════════════════
-# PHASE 3 ADDITIONS — Workload metrics
-# Append these to the bottom of your existing model_manager.py
-# ══════════════════════════════════════════════════════════════
-from collections import defaultdict
-from threading import Lock
+# ═════════════════════════════════════════════════════════════=
+# Workload metrics — per-agent concurrency tracking
+# ═════════════════════════════════════════════════════════════=
 
-_workload_lock  = Lock()
+_workload_lock = Lock()
 _tasks_in_progress: dict[str, int] = defaultdict(int)
 
 
@@ -257,14 +262,24 @@ def acquire_agent_slot(agent_name: str) -> None:
     """Mark one task as in-progress for this agent/role."""
     with _workload_lock:
         _tasks_in_progress[agent_name] += 1
-    log.info("📊 [workload] %s → %d task(s) in progress", agent_name, _tasks_in_progress[agent_name])
+    log.info(
+        "📊 [workload] %s → %d task(s) in progress",
+        agent_name,
+        _tasks_in_progress[agent_name],
+    )
 
 
 def release_agent_slot(agent_name: str) -> None:
     """Mark one task as completed for this agent/role."""
     with _workload_lock:
-        _tasks_in_progress[agent_name] = max(0, _tasks_in_progress[agent_name] - 1)
-    log.info("📊 [workload] %s → %d task(s) in progress", agent_name, _tasks_in_progress[agent_name])
+        _tasks_in_progress[agent_name] = max(
+            0, _tasks_in_progress[agent_name] - 1
+        )
+    log.info(
+        "📊 [workload] %s → %d task(s) in progress",
+        agent_name,
+        _tasks_in_progress[agent_name],
+    )
 
 
 def workload_snapshot() -> dict[str, int]:

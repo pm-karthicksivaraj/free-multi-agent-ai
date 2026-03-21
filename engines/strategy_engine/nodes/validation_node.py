@@ -35,7 +35,6 @@ from typing import TYPE_CHECKING
 from engines.strategy_engine.nodes.router_node import release_agent_slot
 from meta_orchestrator import state
 
-# ── Project root on sys.path ──────────────────────────────────
 _NODE_DIR     = os.path.dirname(os.path.abspath(__file__))
 _ENGINE_DIR   = os.path.abspath(os.path.join(_NODE_DIR, ".."))
 _PROJECT_ROOT = os.path.abspath(os.path.join(_ENGINE_DIR, "..", ".."))
@@ -45,23 +44,17 @@ for _p in (_PROJECT_ROOT, _META_DIR):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-
-# ── Type-checking-only import (FIX v3) ───────────────────────
 if TYPE_CHECKING:
     from meta_orchestrator.state import BuildState
 
-
-# ── Runtime imports ───────────────────────────────────────────
-
 try:
-    from progress_display import NodeProgress
+    from core.progress_display import NodeProgress
 except ImportError:
     class NodeProgress:                          # noqa: E302
         def __init__(self, *a, **kw): pass
         def start(self): pass
         def stop(self, *a): pass
 
-# FIX v3: genuine importlib fallback — was duplicate import in v2
 try:
     from meta_orchestrator.state import compute_error_hash
 except ImportError:
@@ -81,8 +74,6 @@ except ImportError:
             f"  Error: {_e}"
         ) from _e
 
-# switch/eject still imported for other nodes that may share this pattern
-# but validation_node() itself MUST NOT call them (no model needed here)
 try:
     from model_manager import switch_for_agent, eject_after_agent
     _MM_OK = True
@@ -98,12 +89,10 @@ except ImportError:
     try:
         from engines.flutter_engine.pubspec_validator import validate_and_fix as _vaf
         _PREFLIGHT_OK = False
-
         class _FakeResult:
             def __init__(self, ok, errors, log, pubspec_fixed):
                 self.ok = ok; self.errors = errors
                 self.log = log; self.pubspec_fixed = pubspec_fixed
-
         def full_preflight(p, **kw):
             fixed, reason = _vaf(p)
             return _FakeResult(ok=True, errors=[], log=[reason] if fixed else [], pubspec_fixed=fixed)
@@ -122,7 +111,6 @@ except ImportError:
     _SUMMARIES_OK = False
     def build_summaries(p): return {}   # noqa
 
-
 def _log(msg: str) -> None:
     try:
         from core.utils import log_to_file
@@ -130,9 +118,7 @@ def _log(msg: str) -> None:
     except Exception:
         pass
 
-
 def _write_file(path: str, content: str) -> bool:
-    """Write content to path safely. Returns True on success."""
     try:
         os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
         with open(path, "w", encoding="utf-8") as f:
@@ -634,40 +620,26 @@ def validation_node(state: BuildState) -> dict:
     agent_name = cfg.agent_name if cfg else "validator"
 
     try:
-
         """
         LangGraph node: static validation + auto-fix pass.
 
-        IMPORTANT: This node does NO LLM inference.
-        It is 100% static — regex fixes, file I/O, pubspec checks.
-        No model is loaded or ejected here.
-
-        Pipeline:
-        1.  Dart file scan       — apply DART_RULES auto-fixes
-        2.  Forbidden patterns   — flag critical/warning patterns
-        3.  Import dedup         — remove duplicate imports in .dart files
-        4.  pubspec.yaml         — generate:true, intl:any, dev_deps
-        5.  Hive models          — @HiveType, @HiveField, part '*.g.dart'
-        6.  l10n                 — app_en.arb, l10n.yaml
-        7.  analysis_options     — create if missing
-        8.  lib/main.dart        — runApp(), Hive.initFlutter(), async main
-        9.  test/widget_test     — fix imports, root widget, const
-        10. full_preflight()     — pubspec_validator final check
+        CONTRACT:
+        - This node NEVER sets done=True.
+        - It returns:
+          * errors: list of CRITICAL issues (empty means static OK)
+          * build_status:
+              - "validated"          when no critical issues
+              - "validation_errors"  when critical issues found
+        Downstream nodes (review, orchestrator) MUST treat any
+        non-empty errors with build_status starting "validation_"
+        as "build not valid".
         """
-        # FIX v3: REMOVED switch_for_agent("validator")
-        # "validator" has no MODEL_PROFILES entry — loading it wastes 4.62 GB RAM.
-        # This node is 100% static. No LLM call. No model needed.
-
         prog = NodeProgress("validation", "static")
         prog.start()
 
         project   = state.get("output_dir") or state.get("project_path", "")
         iteration = int(state.get("iteration", 0))
-
-        pkg_name = state.get("package_name", "")
-        if not pkg_name:
-            pkg_name = os.path.basename(project) or "my_app"
-
+        pkg_name  = state.get("package_name", "") or (os.path.basename(project) or "my_app")
         required_files = state.get("required_files") or []
 
         _log(
@@ -711,7 +683,7 @@ def validation_node(state: BuildState) -> dict:
                 if not pf.ok:
                     for err in pf.errors:
                         issues.append(f"  ⚠️  [CRITICAL] preflight: {err}")
-                if pf.pubspec_fixed:
+                if getattr(pf, "pubspec_fixed", False):
                     auto_fix.append("  🔧 [preflight] pubspec.yaml fixed")
             except Exception as e:
                 _log(f"validation_node preflight EXCEPTION: {e}")
@@ -733,7 +705,8 @@ def validation_node(state: BuildState) -> dict:
 
             _log(f"validation_node END | fixes={n_fixes} critical={n_critical} warnings={n_warn}")
 
-            summaries = build_summaries(project) if _SUMMARIES_OK else {}
+            summaries    = build_summaries(project) if _SUMMARIES_OK else {}
+            build_status = "validated" if n_critical == 0 else "validation_errors"
 
             return {
                 "validation_fixes":    auto_fix,
@@ -746,7 +719,7 @@ def validation_node(state: BuildState) -> dict:
                 "prev_error_hash":     state.get("error_hash", ""),
                 "done":                False,
                 "iteration":           iteration,
-                "build_status":        "validated" if n_critical == 0 else "validation_errors",
+                "build_status":        build_status,
                 "framework_used":      f"LangGraph/validation-static (iter {iteration})",
                 "package_name":        pkg_name,
             }
@@ -769,10 +742,6 @@ def validation_node(state: BuildState) -> dict:
                 "framework_used":      state.get("framework_used", ""),
                 "package_name":        pkg_name,
             }
-
-        # FIX v3: REMOVED finally: eject_after_agent("validator")
-        # Was ejecting whatever model was currently loaded — caused unexpected
-        # model unloads mid-pipeline. No model is loaded here, so no eject needed.
     finally:
         release_agent_slot(agent_name)
 

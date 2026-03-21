@@ -396,7 +396,7 @@ class DeptSession:
         start_time = time.time()
         _log(f"run START | dept={self.dept} request_len={len(request)}")
 
-        # ── Fresh state per request ───────────────────────────
+        # ── Fresh state per request ─────────────────────────────
         self._board = DeptBlackboard(
             dept        = self.dept,
             model       = cfg["model"],
@@ -414,11 +414,9 @@ class DeptSession:
         )
 
         # ── Short-term memory scoped to this session ──────────
-        self._stm = DeptShortTermMemory(
-            session_id = self._board.meta.session_id,
-            dept       = self.dept,
-        )
+        self._stm = DeptShortTermMemory(self._board.meta.session_id)
         self._board.stm = self._stm
+
 
         # ── Decompose request → TaskDAG ───────────────────────
         _print("\n[bold cyan]🔍 Analyzing request...[/bold cyan]")
@@ -479,6 +477,34 @@ class DeptSession:
         completed_outputs = self._board.get_completed_outputs()
         stats             = self._board.stats()
 
+        # ── Derive session status from task results ───────────
+        # Expect stats to provide at least: total, done, failed, avg_score
+        tasks_total  = stats.get("total", stats.get("total_tasks", 0))
+        tasks_done   = stats.get("done", 0)
+        tasks_failed = stats.get("failed", 0)
+        avg_score    = stats.get("avg_score", 0.0)
+
+        # If your TaskNode state exposes per-task build_status / done, you can
+        # optionally tighten this further:
+        any_invalid = False
+        for task in self._board.dag.all_tasks():
+            s = getattr(task, "state", {}) or {}
+            # build_status coming from validation/review nodes
+            bs = s.get("build_status", "")
+            d  = s.get("done", False)
+            if bs.startswith("validation_") or bs.startswith("review_"):
+                # treat explicit validation/review failures as invalid
+                if bs not in ("validated", "success") or not d:
+                    any_invalid = True
+                    break
+
+        if tasks_failed > 0 or tasks_done < tasks_total or any_invalid:
+            session_status = "FAILED"
+        elif avg_score is not None and avg_score < 0.75:
+            session_status = "WARNING"
+        else:
+            session_status = "SUCCESS"
+
         # ── Update board to merging phase ─────────────────────
         self._board_view.set_phase("merging")
 
@@ -504,6 +530,8 @@ class DeptSession:
                 )
 
         # ── Stop board view ───────────────────────────────────
+        # Optionally pass session_status into the board view stats
+        stats["session_status"] = session_status
         self._board_view.stop(stats=stats)
 
         # ── Write output file ─────────────────────────────────
@@ -513,6 +541,8 @@ class DeptSession:
 
         # ── Print result panel ────────────────────────────────
         elapsed = round(time.time() - start_time, 1)
+        # You can update _print_result to read stats["session_status"]
+        # and color the panel accordingly.
         self._print_result(stats, elapsed, output_path)
 
         # ── Background vault write ────────────────────────────
@@ -523,7 +553,10 @@ class DeptSession:
         ).start()
 
         self._session_outputs.append(final_output)
-        _log(f"run END | elapsed={elapsed}s tasks={stats.get('total_tasks')}")
+        _log(
+            f"run END | elapsed={elapsed}s tasks={stats.get('total_tasks')} "
+            f"status={session_status}"
+        )
 
         return {
             "final_output": final_output,
@@ -534,6 +567,7 @@ class DeptSession:
             "warnings":     self._board.get_warnings(),
             "elapsed":      elapsed,
         }
+
 
     # ── Step 4 ────────────────────────────────────────────────
 
@@ -670,40 +704,88 @@ class DeptSession:
         output_path: Optional[str],
     ) -> None:
         """Print final Rich result panel after board view stops."""
+
+        session_status = stats.get("session_status", "")
+        failed         = stats.get("failed", 0)
+        avg_score      = stats.get("avg_score")
+
+        # Derive status if not already set by run()
+        if not session_status:
+            if failed > 0:
+                session_status = "FAILED"
+            elif avg_score is not None and avg_score < 0.75:
+                session_status = "WARNING"
+            else:
+                session_status = "SUCCESS"
+
         if not _RICH or not console:
             print(
-                f"\nDone: {stats.get('done')}/{stats.get('total_tasks')} "
+                f"\n[{session_status}] "
+                f"Done: {stats.get('done')}/{stats.get('total_tasks')} "
                 f"tasks in {elapsed}s"
             )
             return
 
-        failed = stats.get("failed", 0)
-        colour = "green" if failed == 0 else "yellow"
+        # ── Panel colour + title based on session_status ──────────
+        if session_status == "SUCCESS":
+            border_style = "green"
+            title        = "[bold green]✦ SESSION COMPLETE — SUCCESS ✦[/bold green]"
+            status_line  = "[bold green]✅ All tasks passed review and validation[/bold green]"
+        elif session_status == "WARNING":
+            border_style = "yellow"
+            title        = "[bold yellow]⚠  SESSION COMPLETE — WITH WARNINGS ⚠[/bold yellow]"
+            status_line  = "[bold yellow]⚠  Build passed but avg score below threshold[/bold yellow]"
+        else:  # FAILED
+            border_style = "red"
+            title        = "[bold red]✦ SESSION FAILED ✦[/bold red]"
+            status_line  = "[bold red]❌ One or more tasks failed validation or review[/bold red]"
 
         lines = [
+            status_line,
+            "",
             f"[bold]Tasks[/bold]     : "
             f"{stats.get('done')}/{stats.get('total_tasks')} done  "
             f"{failed} failed  "
             f"{stats.get('skipped', 0)} skipped",
-            f"[bold]Avg score[/bold] : {stats.get('avg_score') or '—'}",
+            f"[bold]Avg score[/bold] : {avg_score or '—'}",
             f"[bold]Time[/bold]      : {elapsed}s",
             f"[bold]Output[/bold]    : {output_path or 'none'}",
         ]
+        llm_time  = stats.get("llm_wall_time")
+        llm_calls = stats.get("llm_calls")
+        if llm_time is not None:
+            lines.append(
+                f"[bold]LLM[/bold]       : {llm_time}s over {llm_calls} calls"
+            )
+
+
         if stats.get("artifacts", 0) > 1:
             lines.append(
-                f"[bold]Artifacts[/bold] : "
-                f"{stats['artifacts']} files written"
+                f"[bold]Artifacts[/bold] : {stats['artifacts']} files written"
             )
+
+        # ── If FAILED, show what failed ───────────────────────────
+        if session_status == "FAILED":
+            failed_tasks = [
+                t for t in self._board.dag.all_tasks()
+                if (getattr(t, "state", {}) or {}).get("done") is False
+            ]
+            if failed_tasks:
+                lines.append("")
+                lines.append("[bold red]Failed tasks:[/bold red]")
+                for t in failed_tasks[:5]:
+                    s     = getattr(t, "state", {}) or {}
+                    bs    = s.get("build_status", "unknown")
+                    errs  = s.get("errors", []) or []
+                    first = errs[0][:80] if errs else "no error detail"
+                    lines.append(f"  • [red]{t.title}[/red] ({bs}) — {first}")
 
         console.print(Panel(
             "\n".join(lines),
-            title        = (
-                "[bold green]✦ SESSION COMPLETE[/bold green]"
-                if failed == 0
-                else "[bold yellow]⚠ SESSION PARTIAL[/bold yellow]"
-            ),
-            border_style = colour,
+            title        = title,
+            border_style = border_style,
         ))
+
 
     def _error_result(
         self,
@@ -716,9 +798,10 @@ class DeptSession:
         return {
             "final_output": f"Error: {msg}",
             "tasks":        [],
-            "stats":        {},
+            "stats":        {"session_status": "FAILED"},
             "avg_score":    None,
             "artifacts":    [],
             "warnings":     [msg],
             "elapsed":      round(time.time() - start_time, 1),
         }
+

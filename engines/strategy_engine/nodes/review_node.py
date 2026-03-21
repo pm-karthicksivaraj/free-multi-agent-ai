@@ -25,7 +25,7 @@ from typing import Any, Dict, List, Optional
 
 from core.model_manager import release_agent_slot
 from meta_orchestrator.persona_manager import select_department_persona
-# ── Project root on sys.path ──────────────────────────────────
+
 _NODE_DIR     = os.path.dirname(os.path.abspath(__file__))
 _ENGINE_DIR   = os.path.abspath(os.path.join(_NODE_DIR, ".."))
 _PROJECT_ROOT = os.path.abspath(os.path.join(_ENGINE_DIR, "..", ".."))
@@ -35,16 +35,14 @@ for _p in (_PROJECT_ROOT, _META_DIR):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-# ── Central config ────────────────────────────────────────────
 try:
     from core.config import get_profile_for_agent
     _CONFIG_OK = True
 except ImportError:
     _CONFIG_OK = False
 
-# ── Guarded imports ───────────────────────────────────────────
 try:
-    from progress_display import NodeProgress
+    from core.progress_display import NodeProgress
 except ImportError:
     class NodeProgress:  # type: ignore[override]
         def __init__(self, *a, **kw) -> None: pass
@@ -72,19 +70,8 @@ try:
     _LESSONS_OK = True
 except ImportError:
     _LESSONS_OK = False
-
-    # Fallback stubs — same signature as load_lessons_semantic
-    def load_lessons_semantic(
-        domain: str = "",
-        request: str = "",
-        top_k: int = 6,
-        max_chars: int = 2000,
-    ) -> str:
-        return ""
-
-    def append_lesson(**kw) -> None:
-        return None
-
+    def load_lessons_semantic(domain: str = "", request: str = "", top_k: int = 6, max_chars: int = 2000) -> str: return ""
+    def append_lesson(**kw) -> None: return None
 
 try:
     from core.file_utils import build_summaries, read_text_file
@@ -94,7 +81,6 @@ except ImportError:
     def build_summaries(p: str) -> Dict[str, Any]: return {}  # noqa
     def read_text_file(p: str, n: int = 3000) -> str: return open(p).read()[:n]  # noqa
 
-# ── Reviewer model from config ────────────────────────────────
 _DEFAULT_REVIEW_MODEL = "qwen35_9b"
 
 if _CONFIG_OK:
@@ -105,10 +91,8 @@ if _CONFIG_OK:
 else:
     _REVIEW_MODEL_NAME = _DEFAULT_REVIEW_MODEL
 
-# ── Prompt safety ─────────────────────────────────────────────
-# FIX: prevents LM Studio 400 / "imend" crash from oversized prompts
-MAX_PROMPT_CHARS        = 10_000   # reviewer prompt budget
-MAX_REVIEW_CONTEXT_CHARS =  5_000  # file context portion only
+MAX_PROMPT_CHARS         = 10_000
+MAX_REVIEW_CONTEXT_CHARS = 5_000
 
 def _safe_truncate(text: str, limit: int = MAX_PROMPT_CHARS) -> str:
     if len(text) <= limit:
@@ -116,12 +100,7 @@ def _safe_truncate(text: str, limit: int = MAX_PROMPT_CHARS) -> str:
     cutoff = max(limit - 200, 0)
     return text[:cutoff] + "\n\n...[PROMPT TRUNCATED — reduce context or file count]..."
 
-# ── LLM loader (FIX: single clean path, no duplicate imports) ─
 def _get_review_llm() -> Any:
-    """
-    Returns LLM client for review.
-    Selects model based on _REVIEW_MODEL_NAME from config.
-    """
     try:
         from llm_config import qwen35_9b, qwen25_coder
         if "35" in _REVIEW_MODEL_NAME or "9b" in _REVIEW_MODEL_NAME:
@@ -172,7 +151,6 @@ _ANTIPATTERNS: List[tuple[str, str, str]] = [
 def _scan_antipatterns(project: str) -> Dict[str, List[str]]:
     findings: Dict[str, List[str]] = {"CRITICAL": [], "WARNING": [], "INFO": []}
     skip_dirs = {".dart_tool", "build", ".git", "__pycache__", ".idea"}
-
     for root, dirs, files in os.walk(project):
         dirs[:] = [d for d in dirs if d not in skip_dirs]
         for fname in files:
@@ -191,8 +169,8 @@ def _scan_antipatterns(project: str) -> Dict[str, List[str]]:
                         findings[severity].append(f"{rel}: {label} ({len(matches)}x)")
             except Exception:
                 pass
-
     return findings
+
 
 # ══════════════════════════════════════════════════════════════
 # CHECKLIST COVERAGE CHECKER
@@ -201,7 +179,6 @@ def _scan_antipatterns(project: str) -> Dict[str, List[str]]:
 def _check_checklist_coverage(project: str, checklist: List[str]) -> List[str]:
     if not checklist:
         return []
-
     dart_content = ""
     skip_dirs = {".dart_tool", "build", ".git"}
     for root, dirs, files in os.walk(project):
@@ -213,7 +190,6 @@ def _check_checklist_coverage(project: str, checklist: List[str]) -> List[str]:
                         dart_content += f.read().lower() + "\n"
                 except Exception:
                     pass
-
     uncovered: List[str] = []
     stopwords = {"with", "from", "that", "this", "have", "will", "should", "must", "user", "able"}
     for item in checklist:
@@ -226,7 +202,6 @@ def _check_checklist_coverage(project: str, checklist: List[str]) -> List[str]:
         hits = sum(1 for kw in keywords if kw in dart_content)
         if hits < max(1, len(keywords) // 2):
             uncovered.append(item)
-
     return uncovered
 
 # ══════════════════════════════════════════════════════════════
@@ -234,12 +209,6 @@ def _check_checklist_coverage(project: str, checklist: List[str]) -> List[str]:
 # ══════════════════════════════════════════════════════════════
 
 def _collect_review_context(state: BuildState, project: str) -> str:
-    """
-    Read key project files for LLM review.
-    FIX v2.2: total output capped at MAX_REVIEW_CONTEXT_CHARS —
-    prevents prompt overflow when project has many large files.
-    plan/contract appended only if budget remains.
-    """
     key_files = [
         "lib/main.dart",
         "lib/app.dart",
@@ -247,7 +216,6 @@ def _collect_review_context(state: BuildState, project: str) -> str:
         "lib/core/theme.dart",
         "pubspec.yaml",
     ]
-
     summary = state.get("files_summary") or {}
     written = state.get("files_written") or []
     extra   = list(summary.keys())[:6] + written[:6]
@@ -255,10 +223,8 @@ def _collect_review_context(state: BuildState, project: str) -> str:
         rel = os.path.relpath(fp, project) if os.path.isabs(fp) else fp
         if rel not in key_files:
             key_files.append(rel)
-
     chunks: List[str] = []
     total_chars = 0
-
     for rel in key_files[:10]:
         if total_chars >= MAX_REVIEW_CONTEXT_CHARS:
             chunks.append("...[context budget reached — remaining files omitted]...")
@@ -278,36 +244,30 @@ def _collect_review_context(state: BuildState, project: str) -> str:
             total_chars += len(chunk)
         except Exception:
             pass
-
-    # Only append plan/contract if budget still available
     plan     = (state.get("plan", "")         or "")[:500]
     contract = (state.get("api_contract", "") or "")[:500]
     if plan and total_chars < MAX_REVIEW_CONTEXT_CHARS:
         chunks.append(f"=== ARCHITECTURE PLAN ===\n{plan}\n=== END ===")
     if contract and total_chars < MAX_REVIEW_CONTEXT_CHARS:
         chunks.append(f"=== API CONTRACT ===\n{contract}\n=== END ===")
-
     return "\n\n".join(chunks) if chunks else "(no files available for review)"
 
-# ══════════════════════════════════════════════════════════════
-# LLM REVIEWER
-# ══════════════════════════════════════════════════════════════
-
 _REVIEW_RULES = """
-FLUTTER 3.x REVIEW CHECKLIST:
-  IMPORTS   : package: imports only — no relative imports crossing lib/
-  THEME     : ColorScheme only — no accentColor, primarySwatch
-  BUTTONS   : ElevatedButton.styleFrom(backgroundColor:, foregroundColor:)
-  TEXTTHEME : bodyMedium/titleMedium/labelLarge — no bodyText1/bodyText2
-  KEYS      : const MyWidget({super.key}) — no old Key? key : super(key:key)
-  HIVE      : @HiveType/@HiveField on every model, part '*.g.dart' present
-  PROVIDER  : MultiProvider at root, ChangeNotifier per domain
-  ROUTER    : GoRouter in lib/core/router.dart, no Navigator.pushNamed
-  L10N      : All strings in ARB, no hardcoded user-visible strings
-  NULL SAFE : Explicit types always, no dynamic where avoidable
-  EVAL      : ZERO eval(), ZERO expression_parser — native arithmetic only
-  BUILD     : pubspec.yaml: generate: true, intl: any, hive_generator in dev_deps
-"""
+    FLUTTER 3.x REVIEW CHECKLIST:
+    IMPORTS   : package: imports only — no relative imports crossing lib/
+    THEME     : ColorScheme only — no accentColor, primarySwatch
+    BUTTONS   : ElevatedButton.styleFrom(backgroundColor:, foregroundColor:)
+    TEXTTHEME : bodyMedium/titleMedium/labelLarge — no bodyText1/bodyText2
+    KEYS      : const MyWidget({super.key}) — no old Key? key : super(key:key)
+    HIVE      : @HiveType/@HiveField on every model, part '*.g.dart' present
+    PROVIDER  : MultiProvider at root, ChangeNotifier per domain
+    ROUTER    : GoRouter in lib/core/router.dart, no Navigator.pushNamed
+    L10N      : All strings in ARB, no hardcoded user-visible strings
+    NULL SAFE : Explicit types always, no dynamic where avoidable
+    EVAL      : ZERO eval(), ZERO expression_parser — native arithmetic only
+    BUILD     : pubspec.yaml: generate: true, intl: any, hive_generator in dev_deps
+    """
+
 
 def _review_with_llm(
     llm:            Any,
@@ -320,7 +280,7 @@ def _review_with_llm(
     framework     = state.get("framework", "Flutter")
     pkg_name      = state.get("package_name", "app")
     request       = (state.get("request", "") or "")[:400]
-    context       = _collect_review_context(state, project)  # already capped
+    context       = _collect_review_context(state, project)
 
     critical_str  = "\n".join(findings["CRITICAL"][:10]) or "None"
     warning_str   = "\n".join(findings["WARNING"][:10])  or "None"
@@ -367,7 +327,6 @@ def _review_with_llm(
         "PASS CRITERIA: score >= 7 AND zero CRITICAL findings AND analyze shows ZERO errors\n"
     )
 
-    # FIX: truncate before sending — prevents 400/imend crash
     prompt = _safe_truncate(raw_prompt)
     result = llm.call(prompt)
     raw    = getattr(result, "content", str(result)) or ""
@@ -423,7 +382,6 @@ def _static_only_report(
     analyze_output: str,
     reason:        str,
 ) -> Dict[str, Any]:
-    """Returns a minimal review result using only static scan data."""
     n_crit = len(findings["CRITICAL"])
     passed = (n_crit == 0 and len(uncovered_frs) == 0
               and ("0 errors" in analyze_output.lower() or not analyze_output))
@@ -486,7 +444,6 @@ def _build_report(
         "## Action Items for Debugger\n\n"
         f"{action_lines}\n"
     )
-
 # ══════════════════════════════════════════════════════════════
 # MAIN NODE
 # ══════════════════════════════════════════════════════════════
@@ -500,14 +457,11 @@ def review_node(state: BuildState) -> Dict[str, Any]:
         """
         LangGraph node: full production-readiness review.
 
-        Pipeline:
-        1. Static anti-pattern scan — fast, no LLM
-        2. Checklist coverage check
-        3. LLM architectural review — with prompt truncation guard
-            FIX: if LLM crashes, falls back to static-only report
-        4. Quality gate: score >= 7 AND CRITICAL == 0 AND analyze clean
-        5. RL bandit reward update
-        6. Write _review_report.md
+        CONTRACT:
+        - This is the ONLY node that sets done=True for a build.
+        - It MUST respect validation_node's build_status/errors:
+          * if build_status starts with 'validation_' and errors non-empty
+            → build cannot pass, done=False.
         """
         persona = select_department_persona(state, department="applications_engineering")
 
@@ -528,31 +482,29 @@ def review_node(state: BuildState) -> Dict[str, Any]:
             except Exception:
                 pkg_name = "my_app"
 
-        analyze_output = state.get("analyze_output", "") or ""
-        checklist      = state.get("checklist", []) or []
-        prev_errors    = state.get("errors", []) or []
-        curr_hash      = state.get("error_hash", "")
+        analyze_output    = state.get("analyze_output", "") or ""
+        checklist         = state.get("checklist", []) or []
+        prev_errors       = state.get("errors", []) or []
+        curr_hash         = state.get("error_hash", "")
+        validation_status = state.get("build_status", "")
 
         _log(
             f"review_node START | iter={iteration} pkg={pkg_name} "
-            f"checklist={len(checklist)} prev_errors={len(prev_errors)}"
+            f"checklist={len(checklist)} prev_errors={len(prev_errors)} "
+            f"validation_status={validation_status}"
         )
 
         try:
-            # ── Step 1: Static scan (always runs — no LLM needed) ─
             print("  🔍 Running static anti-pattern scan...")
             findings = _scan_antipatterns(project)
             n_crit   = len(findings["CRITICAL"])
             n_warn   = len(findings["WARNING"])
             print(f"  🔍 CRITICAL: {n_crit}  WARNINGS: {n_warn}")
 
-            # ── Step 2: Checklist coverage ────────────────────────
             print(f"  🔍 Checking FR coverage ({len(checklist)} items)...")
             uncovered_frs = _check_checklist_coverage(project, checklist)
             print(f"  🔍 Uncovered FRs: {len(uncovered_frs)}")
 
-            # ── Step 3: LLM review — with static fallback ─────────
-            # FIX: if LLM crashes, static report is still written
             print("  🤖 Running LLM architectural review...")
             try:
                 llm = _get_review_llm()
@@ -575,20 +527,25 @@ def review_node(state: BuildState) -> Dict[str, Any]:
 
             print(f"  🤖 LLM score: {quality_score}/10  passed: {llm_passed}")
 
-            # ── Step 4: Quality gate ──────────────────────────────
             analyze_clean = (
                 "0 errors" in analyze_output.lower()
                 or "no issues found" in analyze_output.lower()
                 or not analyze_output
             )
+
+            validation_errors_present = (
+                validation_status.startswith("validation_")
+                and bool(prev_errors)
+            )
+
             passed = (
-                quality_score >= 7
+                not validation_errors_present
+                and quality_score >= 7
                 and n_crit == 0
                 and analyze_clean
                 and len(uncovered_frs) == 0
             )
 
-            # ── Step 5: RL bandit reward update ───────────────────
             try:
                 from core.bandit import bandit as _bandit
                 _self_eval  = float(state.get("self_eval_score") or 5)
@@ -608,7 +565,6 @@ def review_node(state: BuildState) -> Dict[str, Any]:
             except Exception:
                 pass
 
-            # ── NodeExperienceLogger ──────────────────────────────
             try:
                 from core.run_logger import NodeExperienceLogger
                 NodeExperienceLogger.record(
@@ -627,7 +583,6 @@ def review_node(state: BuildState) -> Dict[str, Any]:
             except Exception:
                 pass
 
-            # ── Build error list for debug_node ───────────────────
             new_errors: List[str] = []
             new_errors.extend(findings["CRITICAL"])
             new_errors.extend(f"[WARNING] {w}" for w in findings["WARNING"][:5])
@@ -639,7 +594,6 @@ def review_node(state: BuildState) -> Dict[str, Any]:
 
             new_hash = compute_error_hash(new_errors)
 
-            # ── Write review report ───────────────────────────────
             report = _build_report(
                 pkg_name, quality_score, passed,
                 findings, uncovered_frs, analyze_output,
@@ -680,12 +634,12 @@ def review_node(state: BuildState) -> Dict[str, Any]:
             _log(
                 f"review_node END | passed={passed} score={quality_score} "
                 f"critical={n_crit} uncovered={len(uncovered_frs)} "
-                f"action_items={len(action_items)}"
+                f"action_items={len(action_items)} validation_status={validation_status}"
             )
 
             summaries    = build_summaries(project) if _FILE_UTILS_OK else {}
             build_status = (
-                "success"          if passed
+                "success"              if passed
                 else "review_warnings" if quality_score >= 5
                 else "review_failed"
             )
@@ -698,7 +652,6 @@ def review_node(state: BuildState) -> Dict[str, Any]:
                 "files_written":       state.get("files_written", []),
                 "files_summary":       summaries,
                 "errors":              new_errors,
-                # FIX: was wrong index pattern — just slice the list directly
                 "validation_warnings": findings["CRITICAL"][:5],
                 "analyze_output":      analyze_output,
                 "error_hash":          new_hash,
@@ -733,14 +686,14 @@ def review_node(state: BuildState) -> Dict[str, Any]:
                 "iteration":           iteration,
                 "build_status":        "review_error",
                 "framework_used":      state.get("framework_used", ""),
-                "package_name":        pkg_name if "pkg_name" in dir() else "",
+                "package_name":        pkg_name if "pkg_name" in locals() else "",
                 "current_agent":       persona.role_id,
                 "current_department":  persona.department,
             }
-
         finally:
             if _MM_OK:
                 eject_after_agent("reviewer")
-     
     finally:
         release_agent_slot(agent_name)
+
+__all__ = ["review_node"]

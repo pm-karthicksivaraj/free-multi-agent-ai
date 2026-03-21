@@ -60,7 +60,7 @@ for _p in (_PROJECT_ROOT, _META_DIR):
 
 # FIX C3: single clean fallback — no duplicate method definitions
 try:
-    from progress_display import NodeProgress
+    from core.progress_display import NodeProgress
 except ImportError:
     class NodeProgress:  # type: ignore
         def __init__(self, *a, **kw): pass

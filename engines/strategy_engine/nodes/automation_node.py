@@ -23,9 +23,9 @@ if _PROJECT_ROOT not in sys.path:
 
 try:
     from model_manager import switch_for_agent
-    from progress_display import NodeProgress
+    from core.progress_display import NodeProgress
     from meta_orchestrator.state import BuildState, compute_error_hash
-    from personas import PERSONAS, Persona
+    from meta_orchestrator.personas import PERSONAS, Persona
 except ImportError:
     def switch_for_agent(r, **kw): pass
     

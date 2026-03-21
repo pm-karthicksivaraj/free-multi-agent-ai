@@ -1,22 +1,15 @@
 # ============================================================
-# core/bandit.py — UCB1 Contextual Bandit for Model Selection
-# v2.0
+# core/bandit.py — UCB1 Contextual Bandit for Profile Selection
+# v3.0 (aligned with current models)
 #
-# Changes from v1:
-#   1. BANDIT_FORCE_ACTIVE already present — confirmed working
-#      Just add BANDIT_FORCE_ACTIVE=1 to .env to activate now
-#   2. _BANDIT_ACTIVE_AFTER now configurable via env:
-#      BANDIT_ACTIVE_AFTER=10  (default: 50)
-#   3. update() now appends reward to rl_experiences.jsonl
-#      immediately — in-session rewards survive crashes
-#   4. select() double _load_history() call removed
-#      (was calling it manually then calling self.is_active
-#       which called it again — redundant)
-#   5. select() static fallback now checks domain:category
-#      first, then domain alone — consistent with active path
-#   6. reset() added for unit testing
-#   7. _append_to_log() helper added for in-session persistence
-#   8. stats() adds "force_active" key for dashboard display
+# Context key : f"{domain}:{category}"
+# Arms        : profile keys ("coder", "heavy_coder", "doc", "marketing",
+#                             "planner_pro", etc.)
+# Reward      : composite = 0.7 * self_eval/10 + 0.3 * reviewer/10
+#
+# Env controls:
+#   BANDIT_FORCE_ACTIVE=1    → always use UCB, ignore warmup threshold
+#   BANDIT_ACTIVE_AFTER=10   → min pulls before bandit becomes active
 # ============================================================
 from __future__ import annotations
 
@@ -31,36 +24,47 @@ ROOT_DIR            = os.path.dirname(os.path.dirname(os.path.abspath(__file__))
 RL_EXPERIENCES_FILE = os.path.join(ROOT_DIR, "output", "run_logs", "rl_experiences.jsonl")
 
 # ── Activation threshold ──────────────────────────────────────
-# FIX: now configurable via env — no source edit needed
+
 _BANDIT_ACTIVE_AFTER = int(os.getenv("BANDIT_ACTIVE_AFTER", "50"))
 
-# ── Static fallback model per pipeline/domain ─────────────────
+# ── Static fallback profile per domain ────────────────────────
+# These are PROFILE KEYS from core.config.MODEL_PROFILES /
+# core.config.ROLE_CAPABILITY_MAP, not raw model names.
+
 _STATIC_FALLBACK: Dict[str, str] = {
-    "flutter":          "heavycoder",
-    "web":              "heavycoder",
-    "backend":          "heavycoder",
-    "data_engineering": "heavycoder",
-    "data_science":     "plannerpro",
-    "devops":           "heavycoder",
-    "security":         "heavycoder",
-    "marketing":        "doc",
-    "sales":            "plannerpro",
-    "finance":          "plannerpro",
+    # Code-heavy domains
+    "flutter":          "heavy_coder",
+    "web":              "heavy_coder",
+    "backend":          "heavy_coder",
+    "data_engineering": "heavy_coder",
+    "devops":           "heavy_coder",
+    "security":         "heavy_coder",
+
+    # Data / science / analysis
+    "data_science":     "planner_pro",
+
+    # Business / GTM
+    "marketing":        "marketing",
+    "sales":            "planner_pro",
+    "finance":          "planner_pro",
     "hr":               "doc",
     "writing":          "doc",
+
+    # Catch-all
     "general":          "coder",
 }
 
 # ── UCB exploration constant ──────────────────────────────────
+
 _UCB_C = 1.414
 
 
 class _UCB1Bandit:
     """
-    UCB1 contextual bandit for model arm selection.
+    UCB1 contextual bandit for profile selection.
 
     Context key : f"{domain}:{category}"
-    Arms        : model profile names ("coder", "heavycoder", etc.)
+    Arms        : profile keys ("coder", "heavy_coder", "doc", etc.)
     Reward      : composite = 0.7 * self_eval/10 + 0.3 * reviewer/10
     """
 
@@ -91,16 +95,14 @@ class _UCB1Bandit:
         arms:     Optional[List[str]] = None,
     ) -> str:
         """
-        Select the best model arm for the given context.
+        Select the best profile arm for the given context.
         Falls back to static table when bandit is not yet active.
 
-        FIX: removed redundant double _load_history() call.
-        FIX: static fallback now checks domain:category before domain.
+        FIX: static fallback checks domain:category first, then domain.
         """
         self._ensure_loaded()
 
         if not self.is_active:
-            # FIX: check specific context first, then domain-only fallback
             ctx_key = f"{domain}:{category}"
             return (
                 _STATIC_FALLBACK.get(ctx_key)
@@ -109,8 +111,8 @@ class _UCB1Bandit:
 
         ctx = f"{domain}:{category}"
         available_arms = arms or list(_STATIC_FALLBACK.values())
-        seen:       set = set()
-        unique_arms     = [a for a in available_arms if not (a in seen or seen.add(a))]
+        seen: set = set()
+        unique_arms = [a for a in available_arms if not (a in seen or seen.add(a))]
 
         return self._ucb1_select(ctx, unique_arms)
 
@@ -124,9 +126,9 @@ class _UCB1Bandit:
         """
         Update bandit with observed reward after a run.
 
-        FIX: now also appends to rl_experiences.jsonl immediately
-        so in-session rewards survive crashes.
         reward must be in [0, 1] — clamped if outside.
+        Also appends to rl_experiences.jsonl immediately so in-session
+        rewards survive crashes.
         """
         reward = max(0.0, min(1.0, reward))
         ctx = f"{domain}:{category}"
@@ -134,7 +136,6 @@ class _UCB1Bandit:
         self._values[ctx][arm]  += reward
         self._total             += 1
 
-        # FIX: persist in-session reward immediately
         self._append_to_log(domain, category, arm, reward)
 
     def best_arm(self, domain: str, category: str) -> Tuple[str, float]:
@@ -184,7 +185,6 @@ class _UCB1Bandit:
 
         return {
             "is_active":          self.is_active,
-            # NEW: show whether force-active is set
             "force_active":       os.getenv("BANDIT_FORCE_ACTIVE", "0") == "1",
             "total_pulls":        self._total,
             "active_after":       _BANDIT_ACTIVE_AFTER,
@@ -194,10 +194,7 @@ class _UCB1Bandit:
 
     def reset(self) -> None:
         """
-        NEW: Reset all in-memory state.
-        Use in unit tests to get a clean bandit each time:
-            from core.bandit import bandit
-            bandit.reset()
+        Reset all in-memory state (for unit tests).
         Does NOT delete rl_experiences.jsonl.
         """
         self._counts  = defaultdict(lambda: defaultdict(int))
@@ -235,7 +232,6 @@ class _UCB1Bandit:
         """
         Bootstrap from rl_experiences.jsonl on first access.
         Silent on any IO/parse error — never blocks pipeline.
-        FIX: _loaded set at top so recursive calls are safe.
         """
         self._loaded = True
         if not os.path.exists(RL_EXPERIENCES_FILE):
@@ -263,8 +259,6 @@ class _UCB1Bandit:
                         )
                         arm = _model_name_to_profile(model)
 
-                        # Update counts/values directly — skip _append_to_log
-                        # to avoid writing history records back to the file
                         r   = max(0.0, min(1.0, reward))
                         ctx = f"{domain}:{cat}"
                         self._counts[ctx][arm]  += 1
@@ -284,18 +278,17 @@ class _UCB1Bandit:
         reward:   float,
     ) -> None:
         """
-        NEW: Append a bandit reward record to rl_experiences.jsonl.
-        Runs after every update() call so in-session rewards survive
-        pipeline crashes. Silent on any IO error.
+        Append a bandit reward record to rl_experiences.jsonl.
+        Silent on any IO error.
         """
         try:
             os.makedirs(os.path.dirname(RL_EXPERIENCES_FILE), exist_ok=True)
             record = {
-                "ts":             time.strftime("%Y-%m-%dT%H:%M:%S"),
-                "source":         "bandit_update",
-                "domain":         domain,
-                "category":       category,
-                "model":          arm,
+                "ts":              time.strftime("%Y-%m-%dT%H:%M:%S"),
+                "source":          "bandit_update",
+                "domain":          domain,
+                "category":        category,
+                "model":           arm,
                 "self_eval_score": round(reward * 10, 2),
                 "reviewer_score":  0,
                 "reward":          round(reward, 4),
@@ -309,17 +302,34 @@ class _UCB1Bandit:
 # ── Profile name mapper ───────────────────────────────────────
 
 def _model_name_to_profile(model_name: str) -> str:
-    """Map a raw model name string to a bandit arm (profile key)."""
-    m = model_name.lower()
-    if "14b" in m or "14-b" in m:       return "heavycoder"
-    if "coder" in m and ("7b" in m or "7-b" in m): return "coder"
-    if "qwen3" in m or "plannerpro" in m: return "plannerpro"
-    if "phi" in m or "mistral" in m:     return "doc"
-    if "gemma" in m:                     return "reviewpro"
+    """
+    Map a raw model name string from history to a bandit arm (profile key).
+
+    For existing logs we might still see:
+      - "qwen2.5-coder:7b"
+      - "qwen3.5-9b-mlx"
+      - "mistralai/mistral-7b-instruct-v0.3"
+      - "phi4-mini:latest"
+    We map those into the profile keys used by ROLE_CAPABILITY_MAP:
+      - "coder", "planner_pro", "marketing", "doc"
+    """
+    m = (model_name or "").lower()
+
+    if "qwen2.5-coder" in m:
+        return "coder"
+    if "qwen3.5-9b" in m:
+        return "planner_pro"
+    if "mistral" in m:
+        return "marketing"
+    if "phi4" in m or "phi4-mini" in m:
+        return "doc"
+
+    # Fallback
     return "coder"
 
 
-# ── Module-level singleton ─────────────────────────────────────
+# ── Module-level singleton ────────────────────────────────────
+
 bandit = _UCB1Bandit()
 
 __all__ = [

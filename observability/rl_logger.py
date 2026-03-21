@@ -11,10 +11,11 @@ from typing import Optional
 from meta_orchestrator.memory.db import get_connection
 
 
-# ── Schema bootstrap ─────────────────────────────────────────
+# ── Schema bootstrap ──────────────────────────────────────────
 def _init_rl_table() -> None:
     conn = get_connection()
-    conn.executescript("""
+    conn.executescript(
+        """
         CREATE TABLE IF NOT EXISTS rl_experiences (
             id          TEXT PRIMARY KEY,
             run_id      TEXT DEFAULT '',
@@ -35,7 +36,8 @@ def _init_rl_table() -> None:
             ON rl_experiences(domain, created_at);
         CREATE INDEX IF NOT EXISTS idx_rl_run
             ON rl_experiences(run_id);
-    """)
+        """
+    )
     conn.commit()
 
 
@@ -101,9 +103,17 @@ class NodeExperienceLogger:
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    exp_id, run_id, node, model, prompt_hash,
-                    response[:300], domain, category, persona,
-                    float(reward), time.time(),
+                    exp_id,
+                    run_id,
+                    node,
+                    model,
+                    prompt_hash,
+                    response[:300],
+                    domain,
+                    category,
+                    persona,
+                    float(reward),
+                    time.time(),
                 ),
             )
             conn.commit()
@@ -112,16 +122,12 @@ class NodeExperienceLogger:
             return None
 
     @classmethod
-    def get_rewards_for_node(
-        cls,
-        node:   str,
-        last_n: int = 50,
-    ) -> list[float]:
+    def get_rewards_for_node(cls, node: str, last_n: int = 50) -> list[float]:
         """Return recent reward values for a node — used by bandit UCB1."""
         cls._ensure_init()
         try:
             conn = get_connection()
-            cur  = conn.cursor()
+            cur = conn.cursor()
             cur.execute(
                 """
                 SELECT reward FROM rl_experiences
@@ -150,7 +156,7 @@ class NodeExperienceLogger:
         cls._ensure_init()
         try:
             conn = get_connection()
-            cur  = conn.cursor()
+            cur = conn.cursor()
             cur.execute(
                 """
                 SELECT node,
@@ -177,6 +183,7 @@ class NodeExperienceLogger:
 
 
 # ── Helpers ───────────────────────────────────────────────────
+
 def _sha1(text: str) -> str:
     import hashlib
     return hashlib.sha1(text.encode("utf-8", errors="ignore")).hexdigest()

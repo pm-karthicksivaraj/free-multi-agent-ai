@@ -37,7 +37,7 @@ except ImportError:
     def switch_for_agent(r, **kw): pass
 
 try:
-    from progress_display import NodeProgress
+    from core.progress_display import NodeProgress
 except ImportError:
     class NodeProgress:
         def __init__(self, *a, **k): pass

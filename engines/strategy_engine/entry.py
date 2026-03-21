@@ -101,7 +101,7 @@ def _progress(*labels):
 
         def __enter__(self):
             try:
-                from progress_display import NodeProgress
+                from core.progress_display import NodeProgress
                 self._inner = NodeProgress(*labels)
                 self._inner.start()
             except Exception:

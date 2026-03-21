@@ -49,7 +49,7 @@ for _p in (_PROJECT_ROOT, _META_DIR):
 # ── Guarded imports ───────────────────────────────────────────
 
 try:
-    from progress_display import NodeProgress
+    from core.progress_display import NodeProgress
 except ImportError:
     class NodeProgress:  # type: ignore[override]
         def __init__(self, *a, **kw) -> None: pass

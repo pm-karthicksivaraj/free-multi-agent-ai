@@ -71,7 +71,7 @@ except ImportError:
 
 # ── Progress display ───────────────────────────────────────────
 try:
-    from progress_display import NodeProgress
+    from core.progress_display import NodeProgress
     _PROGRESS_OK = True
 except ImportError:
     _PROGRESS_OK = False
@@ -82,7 +82,7 @@ except ImportError:
 
 # ── Role detector ──────────────────────────────────────────────
 try:
-    from role_detector import build_state_update
+    from core.role_detector import build_state_update
     _ROLE_DETECTOR_OK = True
 except ImportError:
     _ROLE_DETECTOR_OK = False

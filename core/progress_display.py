@@ -1,82 +1,105 @@
+# ============================================================
+# progress_display.py — Modern Rich Node Progress v2
+# ============================================================
 from __future__ import annotations
+
 import time
 import threading
 from typing import Optional
 
-try:
-    from rich.console import Console
-    from rich.live import Live
-    from rich.table import Table
-    from rich import box
-    _RICH = True
-except ImportError:
-    _RICH = False
+from rich.console import Console
+from rich.live import Live
+from rich.table import Table
+from rich.progress import Progress, SpinnerColumn, TextColumn, BarColumn, TimeElapsedColumn, TimeRemainingColumn
+from rich import box
 
-console = Console() if _RICH else None
+console = Console()
 
 
 class NodeProgress:
-    def __init__(self, *node_labels: str) -> None:
-        self._labels    = list(node_labels)
-        self._active    = node_labels[0] if node_labels else ""
-        self._start     = time.time()
+    def __init__(self, *node_labels: str, total_steps: int = 10) -> None:
+        self._labels = list(node_labels)
+        self._active = node_labels[0] if node_labels else "Processing"
+        self._start = time.time()
         self._live: Optional[Live] = None
-        self._running   = False
-        self._lock      = threading.Lock()
+        self._running = False
+        self._lock = threading.Lock()
+        self._progress = Progress(
+            SpinnerColumn(spinner_name="dots9"),
+            TextColumn("[progress.description]{task.description}"),
+            BarColumn(bar_width=None),
+            "[progress.percentage]{task.percentage:>3.0f}%",
+            TimeElapsedColumn(),
+            TimeRemainingColumn(),
+            transient=True
+        )
+        self._task_id = self._progress.add_task(
+            description=f"[cyan]{self._active}[/cyan]",
+            total=total_steps,
+            completed=0
+        )
 
     def set_active(self, node: str) -> None:
         with self._lock:
             self._active = node
-
-    def _make_table(self):
-        if not _RICH:
-            return ""
-        t = Table(box=box.SIMPLE, show_header=False, padding=(0, 1), expand=False)
-        t.add_column(width=3); t.add_column(width=20)
-        t.add_column(width=20); t.add_column(width=12)
-        elapsed = int(time.time() - self._start)
-        m, s = divmod(elapsed, 60)
-        ts = f"{m}m {s}s" if m else f"{s}s"
-        with self._lock:
-            active = self._active
-        for label in self._labels:
-            on = label == active
-            t.add_row(
-                "⚙️ " if on else "   ",
-                f"[bold green]{label}[/bold green]" if on else f"[dim]{label}[/dim]",
-                "[bold green]Running[/bold green]" if on else "[dim]waiting[/dim]",
-                f"[dim]⏱  {ts}[/dim]" if on else "",
+            self._progress.update(
+                self._task_id,
+                description=f"[cyan]{node}[/cyan]",
+                completed=self._progress.tasks[self._task_id].completed + 1
             )
-        return t
+
+    def advance(self, amount: float = 1.0) -> None:
+        with self._lock:
+            self._progress.advance(self._task_id, amount)
 
     def start(self) -> None:
-        if not _RICH or not console:
+        if self._running:
             return
         self._running = True
-        self._live = Live(self._make_table(), console=console,
-                          refresh_per_second=2, transient=True)
+        self._live = Live(
+            self._progress,
+            console=console,
+            refresh_per_second=8,
+            transient=True
+        )
         self._live.start()
-        threading.Thread(target=self._loop, daemon=True).start()
+        threading.Thread(target=self._refresh_loop, daemon=True).start()
 
-    def _loop(self) -> None:
+    def _refresh_loop(self) -> None:
         while self._running:
             if self._live:
-                self._live.update(self._make_table())
-            time.sleep(0.5)
+                self._live.update(self._progress)
+            time.sleep(0.4)
 
-    # ← KEY FIX: stop() takes only optional label, NOT exc_type/exc_val/exc_tb
-    def stop(self, label: str = "", color: str = "") -> None:
+    def stop(self, label: str = "", color: str = "green") -> None:
         self._running = False
         if self._live:
-            try: self._live.stop()
-            except Exception: pass
+            try:
+                self._progress.update(
+                    self._task_id,
+                    description=f"[{color}]{label or 'Completed'}[/{color}]",
+                    completed=self._progress.tasks[self._task_id].total
+                )
+                self._live.update(self._progress)
+                time.sleep(0.6)  # brief flash of completion
+                self._live.stop()
+            except Exception:
+                pass
             self._live = None
 
     def __enter__(self) -> "NodeProgress":
         self.start()
         return self
 
-    # ← KEY FIX: __exit__ is separate — absorbs all 3 Python exception args
     def __exit__(self, exc_type, exc_val, exc_tb) -> bool:
-        self.stop()
+        self.stop("Failed" if exc_type else "Done", "red" if exc_type else "green")
         return False
+
+
+# Quick usage example (for testing)
+if __name__ == "__main__":
+    with NodeProgress("Intake", "Planner", "Coder", total_steps=12) as prog:
+        for i in range(12):
+            time.sleep(0.6)
+            prog.set_active(["Intake", "Planner", "Coder", "Validate"][i % 4])
+            prog.advance()

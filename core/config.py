@@ -1,16 +1,15 @@
 # ============================================================
-# core/config.py — Central configuration v3.2 (cleaned)
+# core/config.py — Central configuration v4.0 (cleaned)
 #
 # Runtime policy (14 GB Mac):
-# - Reasoning/planning      → LM Studio  Qwen3.5-9B-MLX
-# - Coding/debug/test/etc.  → Ollama    qwen2.5-coder:7b
-# - Deep review             → LM Studio Gemma-2-9B
-# - Marketing/product copy  → LM Studio Mistral-7B-Instruct
-# - Lightweight doc polish  → Ollama    Phi4-mini
+# - Reasoning/planning      → LM Studio  qwen3.5-9b-mlx
+# - Marketing/product copy  → LM Studio  mistralai/mistral-7b-instruct-v0.3
+# - Coding/debug/test/etc.  → Ollama     qwen2.5-coder:7b
+# - Docs/HR/Support         → Ollama     phi4-mini:latest
 #
 # LM Studio RAM rule:
-# - Reasoning, review_pro, marketing share LM Studio RAM.
-# - Coder group is on Ollama → no LM Studio RAM conflict.
+# - Reasoning / marketing / review_pro share LM Studio RAM.
+# - Coder and doc groups are on Ollama → no LM Studio RAM conflict.
 # ============================================================
 from __future__ import annotations
 
@@ -36,13 +35,14 @@ def set_debug_routing(enabled: bool) -> None:
 class ConfigError(RuntimeError):
     pass
 
+
 PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
 VAULT_DIR    = os.path.join(PROJECT_ROOT, "..", "vault")
 SKILLS_DIR   = os.path.join(PROJECT_ROOT, "..", "skills")
 UI_SKILL_DIR = os.path.join(SKILLS_DIR, "ui-ux-pro-max")
 
-
 # ── YAML-backed configs (departments/domains/models.yaml) ─────
+
 
 def _config_path(name: str) -> str:
     here = os.path.dirname(os.path.abspath(__file__))
@@ -106,14 +106,14 @@ def get_profile(name: str) -> Dict[str, Any]:
 
 def get_profile_for_agent(agent: str) -> Dict[str, Any]:
     """
-    Backwards-compatible YAML lookup for company-mode.
-    For LangGraph agents, use get_model_profile/AgentConfig instead.
+    Legacy YAML lookup (company-mode, non-LangGraph paths).
+    LangGraph agents should use AgentConfig/MODEL_PROFILES instead.
     """
     cfg = _load_models_config()
     profile_name = cfg.get("agents", {}).get(agent)
     if not profile_name:
-        # Soft fallback instead of hard error.
-        return get_profile("general")
+        # Soft fallback
+        return get_profile("planner_heavy")
     return get_profile(profile_name)
 
 
@@ -126,46 +126,55 @@ def get_team_for_domain(domain: str) -> List[str]:
 
 
 # ── Version ───────────────────────────────────────────────────
-VERSION = "3.2.0"
+
+VERSION = "4.0.0"
 
 # ── Endpoints ─────────────────────────────────────────────────
+
 OLLAMA_BASE_URL    = os.getenv("OLLAMA_BASE_URL",    "http://localhost:11434")
 LM_STUDIO_BASE_URL = os.getenv("LM_STUDIO_BASE_URL", "http://localhost:1234")
 LM_STUDIO_API_KEY  = os.getenv("LM_STUDIO_API_KEY",  "lm-studio")
 
 # ── Output directories ────────────────────────────────────────
+
 OUTPUT_BASE_DIR = os.path.expanduser(os.getenv("OUTPUT_DIR", "~/Desktop/ai-projects"))
 LOG_DIR         = os.path.join(OUTPUT_BASE_DIR, "logs")
 REPORTS_DIR     = os.path.join(OUTPUT_BASE_DIR, "reports")
 BUILDS_DIR      = os.path.join(OUTPUT_BASE_DIR, "builds")
 
 # ── Runtime limits ────────────────────────────────────────────
+
 LANGGRAPH_RECURSION_LIMIT = int(os.getenv("RECURSION_LIMIT",      "30"))
 MAX_DEBUG_ITERATIONS      = int(os.getenv("MAX_DEBUG_ITERATIONS", "5"))
 MAX_RAM_GB                = float(os.getenv("MAX_RAM_GB",          "14.0"))
 SAFE_SINGLE_MODEL_GB      = float(os.getenv("SAFE_SINGLE_MODEL_GB","8.5"))
 
 # ── HTTP timeouts ─────────────────────────────────────────────
+
 HTTP_CONNECT_TIMEOUT = 30.0
 HTTP_READ_TIMEOUT    = 600.0
 HTTP_WRITE_TIMEOUT   = 60.0
 
 # ── Per-backend safe context caps ─────────────────────────────
+
 CONTEXT_LIMITS: dict[str, int] = {
     "lmstudio": 8192,
     "ollama":   4096,
 }
 
-
 # ══════════════════════════════════════════════════════════════
 # MODEL PROFILES (LangGraph agents)
+# These mirror the installed models:
+#   - LM Studio: qwen3.5-9b-mlx, mistralai/mistral-7b-instruct-v0.3
+#   - Ollama:   qwen2.5-coder:7b, phi4-mini:latest
 # ══════════════════════════════════════════════════════════════
+
 
 def _qwen35() -> dict:
     return {
         "name":    "Qwen3.5-9B-MLX",
         "path":    "qwen3.5-9b-mlx",
-        "ram_gb":  5.98,
+        "ram_gb":  6.0,
         "ctx":     8192,
         "backend": "lmstudio",
     }
@@ -175,14 +184,34 @@ def _qwen_coder7b() -> dict:
     return {
         "name":    "Qwen2.5-Coder-7B",
         "path":    "qwen2.5-coder:7b",
-        "ram_gb":  4.0,
+        "ram_gb":  4.7,
+        "ctx":     4096,
+        "backend": "ollama",
+    }
+
+
+def _mistral7b() -> dict:
+    return {
+        "name":    "Mistral-7B-Instruct",
+        "path":    "mistralai/mistral-7b-instruct-v0.3",
+        "ram_gb":  4.4,
+        "ctx":     4096,
+        "backend": "lmstudio",
+    }
+
+
+def _phi4_mini() -> dict:
+    return {
+        "name":    "Phi-4-Mini",
+        "path":    "phi4-mini:latest",
+        "ram_gb":  2.5,
         "ctx":     4096,
         "backend": "ollama",
     }
 
 
 MODEL_PROFILES: dict[str, dict] = {
-    # ── Primary reasoning / planning (LM Studio) ─────────────
+    # ── Primary reasoning / planning (LM Studio, Qwen3.5-9B-MLX)
     "planner":      _qwen35(),
     "planner_pro":  _qwen35(),
     "architect":    _qwen35(),
@@ -190,54 +219,28 @@ MODEL_PROFILES: dict[str, dict] = {
     "autogen":      _qwen35(),
     "general":      _qwen35(),
 
-    # ── Coding / debug / test / review (Ollama) ──────────────
-    # All share Qwen2.5-Coder-7B via Ollama /generate.
+    # ── Coding / debug / test / security (Ollama, Qwen2.5-Coder-7B)
     "coder":        _qwen_coder7b(),
     "heavy_coder":  _qwen_coder7b(),
-    # NOTE: 'heavycoder' is just a bandit-arm alias → mapped in AGENT_MODEL_MAP.
     "debugger":     _qwen_coder7b(),
     "tester":       _qwen_coder7b(),
     "security":     _qwen_coder7b(),
     "reviewer":     _qwen_coder7b(),
     "documenter":   _qwen_coder7b(),
 
-    # ── Specialist review (LM Studio) ────────────────────────
-    "review_pro": {
-        "name":    "Gemma-2-9B",
-        "path":    "google/gemma-2-9b",
-        "ram_gb":  5.76,
-        "ctx":     8192,
-        "backend": "lmstudio",
-    },
+    # ── Specialist deep review (LM Studio, reuse Qwen3.5-9B-MLX)
+    "review_pro":   _qwen35(),
 
-    # ── Product / marketing copy (LM Studio) ─────────────────
-    "product": {
-        "name":    "Mistral-7B-Instruct",
-        "path":    "mistralai/mistral-7b-instruct-v0.3",
-        "ram_gb":  4.37,
-        "ctx":     4096,
-        "backend": "lmstudio",
-    },
-    "marketing": {
-        "name":    "Mistral-7B-Instruct",
-        "path":    "mistralai/mistral-7b-instruct-v0.3",
-        "ram_gb":  4.37,
-        "ctx":     4096,
-        "backend": "lmstudio",
-    },
+    # ── Product / marketing copy (LM Studio, Mistral-7B-Instruct)
+    "product":      _mistral7b(),
+    "marketing":    _mistral7b(),
 
-    # ── Lightweight doc/editor (Ollama) ──────────────────────
-    "doc": {
-        "name":    "Phi4-Mini",
-        "path":    "phi4-mini:latest",
-        "ram_gb":  2.5,
-        "ctx":     4096,
-        "backend": "ollama",
-    },
+    # ── Lightweight doc/editor (Ollama, Phi-4-Mini)
+    "doc":          _phi4_mini(),
 }
 
-
 # ── Agent → profile key map ───────────────────────────────────
+
 AGENT_MODEL_MAP: dict[str, str] = {
     "architect":    "architect",
     "planner":      "planner",
@@ -248,7 +251,7 @@ AGENT_MODEL_MAP: dict[str, str] = {
     "documenter":   "documenter",
     "coder":        "coder",
     "heavy_coder":  "heavy_coder",
-    "heavycoder":   "heavy_coder",      # alias for bandit arm
+    "heavycoder":   "heavy_coder",      # alias
     "debugger":     "debugger",
     "tester":       "tester",
     "security":     "security",
@@ -259,15 +262,14 @@ AGENT_MODEL_MAP: dict[str, str] = {
     "general":      "general",
 }
 
-
 # ── Mode → best profile key ───────────────────────────────────
+
 MODE_BEST_MODEL: dict[str, str] = {
     "new":     "planner_pro",
     "fix":     "debugger",
     "feature": "planner_pro",
     "debug":   "debugger",
 }
-
 
 # ══════════════════════════════════════════════════════════════
 # DOMAIN CONSTANTS + KEYWORD LISTS (single source)
@@ -373,10 +375,10 @@ DOMAIN_KEYWORD_REGISTRY: dict[str, list[str]] = {
     ],
 }
 
-
 # ══════════════════════════════════════════════════════════════
 # HELPERS
 # ══════════════════════════════════════════════════════════════
+
 
 def get_model_profile(agent_name: str) -> dict:
     key = AGENT_MODEL_MAP.get(agent_name, agent_name)
@@ -409,7 +411,7 @@ def validate_config() -> list[str]:
         warnings.append(f"OUTPUT_DIR not writable: {OUTPUT_BASE_DIR} — {e}")
 
     try:
-        import psutil
+        import psutil  # type: ignore
         avail_gb = psutil.virtual_memory().available / (1024 ** 3)
         if avail_gb < 6.0:
             warnings.append(
@@ -446,6 +448,7 @@ def ensure_dirs() -> None:
 
 # ══════════════════════════════════════════════════════════════
 # RAM GROUPS (for LM Studio swap logic)
+# Only LM Studio-backed groups go into LM_STUDIO_RAM_GROUPS.
 # ══════════════════════════════════════════════════════════════
 
 RAM_GROUP_REASONING = frozenset({
@@ -453,7 +456,7 @@ RAM_GROUP_REASONING = frozenset({
     "researcher", "autogen", "general",
 })
 
-# Coder group now on Ollama; kept only for bookkeeping.
+# Coder & doc groups are on Ollama (kept for bookkeeping only)
 RAM_GROUP_CODER = frozenset({
     "coder", "heavy_coder", "debugger",
     "tester", "security", "reviewer", "documenter",
@@ -471,17 +474,16 @@ RAM_GROUP_LITE = frozenset({
     "doc",
 })
 
-# Only LM Studio-backed groups participate in RAM ejection.
 LM_STUDIO_RAM_GROUPS: list[frozenset] = [
     RAM_GROUP_REASONING,
     RAM_GROUP_REVIEW,
     RAM_GROUP_MARKETING,
 ]
 
-
 # ══════════════════════════════════════════════════════════════
 # AgentConfig + Role Capability Map
 # ══════════════════════════════════════════════════════════════
+
 
 @dataclass
 class AgentConfig:
@@ -546,7 +548,7 @@ ROLE_CAPABILITY_MAP: dict[str, dict] = {
     "marketing":  {"profile": "marketing",   "worker": "marketing_node"},
     "product":    {"profile": "product",     "worker": "product_node"},
 
-    # Review pro
+    # Deep review
     "review_pro": {"profile": "review_pro",  "worker": "review_pro_node"},
 }
 

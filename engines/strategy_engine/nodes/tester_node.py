@@ -26,7 +26,7 @@ if _PROJECT_ROOT not in sys.path:
 try:
     from meta_orchestrator.state import BuildState
     from model_manager import switch_for_agent
-    from progress_display import NodeProgress
+    from core.progress_display import NodeProgress
 except ImportError:
     from meta_orchestrator.state import BuildState
     def switch_for_agent(r, **kw): pass

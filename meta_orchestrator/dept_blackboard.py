@@ -22,6 +22,7 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
+
 from chromadb import Client
 
 from meta_orchestrator.task_dag import TaskDAG, TaskNode, TaskStatus
@@ -29,21 +30,26 @@ from meta_orchestrator.task_dag import TaskDAG, TaskNode, TaskStatus
 
 @dataclass
 class SessionMeta:
-    """Immutable dept-level context loaded before user types request."""
+    """Dept-level context loaded at session start."""
     session_id:   str
     dept:         str
     model:        str
     persona_id:   str
     pipeline:     List[str]
-    rubric_path:  Optional[str]   = None   # ClawWork eval rubric JSON path
-    created_at:   float           = field(default_factory=time.time)
+    rubric_path:  Optional[str] = None   # ClawWork eval rubric JSON path
+    created_at:   float         = field(default_factory=time.time)
+
+    # Session-level LLM metrics (mutable)
+    llm_wall_time: float = 0.0   # total seconds spent in LLM calls
+    llm_calls:      int   = 0    # number of LLM tasks executed
+    failed_tasks:   int   = 0    # tasks that failed in this session
 
 
 class DeptBlackboard:
     """
     Central shared state for one dept session.
 
-    Thread-safety guarantees:
+    Thread-safety:
       All public methods acquire self._lock (RLock) before any read/write.
       Callers must NOT hold the lock themselves — all methods are self-contained.
 
@@ -53,8 +59,14 @@ class DeptBlackboard:
       Written to ClawVault on close().
     """
 
-    def __init__(self, dept: str, model: str, persona_id: str,
-                 pipeline: List[str], rubric_path: Optional[str] = None) -> None:
+    def __init__(
+        self,
+        dept: str,
+        model: str,
+        persona_id: str,
+        pipeline: List[str],
+        rubric_path: Optional[str] = None,
+    ) -> None:
         self._lock = threading.RLock()
 
         self.meta = SessionMeta(
@@ -81,9 +93,9 @@ class DeptBlackboard:
         self._artifacts: List[str] = []
 
         # ClawWork scores per task
-        self._scores: Dict[str, float] = {}     # task_id → score
+        self._scores: Dict[str, float] = {}  # task_id → score
 
-        # Session-level errors (non-fatal)
+        # Session-level warnings (non-fatal)
         self._warnings: List[str] = []
 
     # ── DAG access ────────────────────────────────────────────
@@ -103,8 +115,12 @@ class DeptBlackboard:
             self.dag.mark_running(task_id)
             self._log("task_started", task_id=task_id)
 
-    def task_done(self, task_id: str, output: str,
-                  score: Optional[float] = None) -> None:
+    def task_done(
+        self,
+        task_id: str,
+        output: str,
+        score: Optional[float] = None,
+    ) -> None:
         with self._lock:
             self.dag.mark_done(task_id, output, score)
             # Write output into shared context so later tasks can read it
@@ -120,6 +136,7 @@ class DeptBlackboard:
         with self._lock:
             self.dag.mark_failed(task_id, error)
             self._log("task_failed", task_id=task_id, error=error[:200])
+            # LLMQueue also increments meta.failed_tasks; this keeps an event trail only.
 
     def all_done(self) -> bool:
         with self._lock:
@@ -201,17 +218,22 @@ class DeptBlackboard:
                 "avg_score":     self.average_score(),
                 "total_seconds": round(sum(durations), 1) if durations else 0,
                 "artifacts":     len(self._artifacts),
+                "llm_wall_time": round(self.meta.llm_wall_time, 1),
+                "llm_calls":     self.meta.llm_calls,
+                "failed_tasks":  self.meta.failed_tasks,
             }
 
     # ── Event log ─────────────────────────────────────────────
 
     def _log(self, event: str, **kwargs: Any) -> None:
         """Internal — always called under lock."""
-        self._event_log.append({
-            "ts":    round(time.time(), 3),
-            "event": event,
-            **kwargs,
-        })
+        self._event_log.append(
+            {
+                "ts":    round(time.time(), 3),
+                "event": event,
+                **kwargs,
+            }
+        )
 
     def get_event_log(self) -> List[Dict[str, Any]]:
         with self._lock:
@@ -233,6 +255,7 @@ class DeptBlackboard:
             f"{s['failed']} failed, {s['skipped']} skipped",
             f"Avg Score  : {s['avg_score']}",
             f"Total time : {s['total_seconds']}s",
+            f"LLM time   : {s['llm_wall_time']}s over {s['llm_calls']} calls",
             "",
             "## Task Outputs",
         ]
@@ -246,29 +269,31 @@ class DeptBlackboard:
         with self._lock:
             print(self.dag.summary())
 
+
 class DeptShortTermMemory:
     """
     Per-session Chroma collection.
     Tasks write outputs → next tasks query for context.
     Cleared on session.close().
     """
-    def __init__(self, session_id: str):
-        self._client = Client()   # in-memory
-        self._col    = self._client.create_collection(session_id)
 
-    def write(self, task_id: str, output: str, metadata: dict):
+    def __init__(self, session_id: str):
+        self._client = Client()  # in-memory
+        self._col = self._client.create_collection(session_id)
+
+    def write(self, task_id: str, output: str, metadata: dict) -> None:
         self._col.add(
-            documents = [output[:1000]],
-            ids       = [task_id],
-            metadatas = [metadata],
+            documents=[output[:1000]],
+            ids=[task_id],
+            metadatas=[metadata],
         )
 
-    def query(self, query_text: str, n=3) -> list[str]:
+    def query(self, query_text: str, n: int = 3) -> List[str]:
         results = self._col.query(
-            query_texts = [query_text],
-            n_results   = n,
+            query_texts=[query_text],
+            n_results=n,
         )
         return results["documents"][0]
 
-    def clear(self):
+    def clear(self) -> None:
         self._client.delete_collection(self._col.name)

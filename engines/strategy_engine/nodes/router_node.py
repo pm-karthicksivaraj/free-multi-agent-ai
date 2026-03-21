@@ -41,7 +41,7 @@ except ImportError:
 
 # ── Role detector ─────────────────────────────────────────────
 try:
-    from role_detector import (
+    from core.role_detector import (
         detect_required_roles,
         detect_primary_role,
         build_state_update,

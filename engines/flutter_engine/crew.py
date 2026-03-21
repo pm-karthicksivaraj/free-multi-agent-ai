@@ -47,9 +47,9 @@ def _import_deps():
     from core.utils      import extract_json, sanitize_package_name, log_to_file
     from core.file_utils import count_flutter_errors, build_summaries
     from tools            import get_tools_for_agent, set_project_path
-    from progress_display import NodeProgress
-    from project_detector import ProjectProfile
-    from tasks            import create_tasks
+    from core.progress_display import NodeProgress
+    from core.project_detector import ProjectProfile
+    from meta_orchestrator.tasks            import create_tasks
 
     return (
         OLLAMA_BASE_URL, LM_STUDIO_BASE_URL, LM_STUDIO_API_KEY,

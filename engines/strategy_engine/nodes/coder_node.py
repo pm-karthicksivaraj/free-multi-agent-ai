@@ -174,7 +174,7 @@ class Persona:
     collaboration:    List[str] = field(default_factory=list)
 
 try:
-    from personas import PERSONAS, get_persona
+    from meta_orchestrator.personas import PERSONAS, get_persona
 except ImportError:
     PERSONAS: Dict[str, Persona] = {
         "senior_fullstack":      Persona(),
@@ -205,7 +205,7 @@ class _FallbackDetection:
     primary_department: Any                    = field(default_factory=_FallbackDept2)
 
 try:
-    from role_detector import detect_required_roles, detect_primary_role
+    from core.role_detector import detect_required_roles, detect_primary_role
 except ImportError:
     def detect_required_roles(request: str) -> _FallbackDetection:  # type: ignore
         return _FallbackDetection()

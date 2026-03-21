@@ -56,7 +56,7 @@ def _log(msg: str) -> None:
 
 def _progress(*labels):
     try:
-        from progress_display import NodeProgress
+        from core.progress_display import NodeProgress
         return NodeProgress(*labels)
     except Exception:
         class _Dummy:

@@ -26,6 +26,31 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import concurrent.futures
 
+# Add near top, after imports and before LLMQueue class
+DEFAULT_SLOT_TIMEOUT = int(os.getenv("LLM_SLOT_WAIT_TIMEOUT", "600"))
+SESSION_LLM_BUDGET_SECS = int(os.getenv("SESSION_LLM_BUDGET_SECS", "2700"))  # 45 min
+
+
+def _get_task_timeout_secs(task: TaskNode) -> int:
+    """
+    Dynamic per-task timeout based on dept + sub_task size.
+    Long Flutter/backend/devops tasks get more time.
+    """
+    base = DEFAULT_SLOT_TIMEOUT  # 600 by default
+    dept = (getattr(task, "dept", "") or "").lower()
+    length_factor = min(len(task.sub_task or "") / 2000.0, 1.5)  # 0–1.5x
+
+    if dept in {"flutter", "python", "backend", "devops", "security"}:
+        base = 900  # 15 min
+    elif dept in {"data", "ml", "finance"}:
+        base = 900
+    elif dept in {"marketing", "content", "sales", "support", "hr"}:
+        base = 600
+
+    timeout = int(base * (0.75 + 0.5 * length_factor))  # 0.75–1.5x base
+    return max(timeout, 300)  # never below 5 min
+
+
 # ── Path setup ────────────────────────────────────────────────
 _HERE         = os.path.dirname(os.path.abspath(__file__))
 _PROJECT_ROOT = os.path.abspath(os.path.join(_HERE, ".."))
@@ -167,7 +192,7 @@ def _run_task_pipeline(
     else:
         try:
             from core.config              import OUTPUT_BASE_DIR
-            from project_detector         import analyze_request
+            from core.project_detector         import analyze_request
             from meta_orchestrator.state  import make_initial_state
             from meta_orchestrator.langgraph_engine import get_graph_for_nodes
 
@@ -227,69 +252,166 @@ def _run_task_pipeline(
 # ══════════════════════════════════════════════════════════════
 class LLMQueue:
     def __init__(self, model: str, max_threads: int = 4) -> None:
-        self.model    = model
-        self._dept    = model.replace(":", "_").replace(".", "_")
+        self.model       = model
+        self._dept       = model.replace(":", "_").replace(".", "_")
         self._semaphore  = threading.Semaphore(1)
-        self._heap:      List[LLMJob]          = []
-        self._heap_lock  = threading.Lock()
+
+        # Priority heap and lock
+        self._heap: List[LLMJob] = []
+        self._heap_lock = threading.Lock()
+
         # L13 FIX: use cpu_count but cap at max_threads
         workers = min(max_threads, max(1, (os.cpu_count() or 4)))
         self._pool = ThreadPoolExecutor(
-            max_workers      = workers,
-            thread_name_prefix = f"llmq_{self._dept}",
+            max_workers=workers,
+            thread_name_prefix=f"llmq_{self._dept}",
         )
-        self._active_tasks: Dict[str, Future] = {}
+
         self._stop_event = threading.Event()
 
     # ── Public API ────────────────────────────────────────────
     def run_until_done(
-        self, blackboard, request,
-        on_task_start=None, on_task_done=None, on_task_failed=None,
+        self,
+        blackboard: DeptBlackboard,
+        request: str,
+        on_task_start: Optional[Callable] = None,
+        on_task_done: Optional[Callable] = None,
+        on_task_failed: Optional[Callable] = None,
     ) -> None:
-        submitted: set[str]                               = set()
-        futures:   Dict[concurrent.futures.Future, TaskNode] = {}
-        lock       = threading.Lock()
+        """
+        Drive the session until DAG has no more runnable tasks
+        or the session LLM budget is exhausted.
+        """
+        # Initialize session metrics on blackboard.meta
+        meta = getattr(blackboard, "meta", None)
+        if meta is not None:
+            meta.llm_wall_time = getattr(meta, "llm_wall_time", 0.0)
+            meta.llm_calls = getattr(meta, "llm_calls", 0)
+            meta.failed_tasks = getattr(meta, "failed_tasks", 0)
 
-        def _submit_ready() -> None:
-            for task in blackboard.dag.get_ready_tasks():
-                with lock:
-                    if task.id in submitted:
-                        continue
-                    submitted.add(task.id)
-                future = self._pool.submit(
-                    self._run_task, task, blackboard, request,
-                    on_task_start, on_task_done, on_task_failed,
+        # Seed heap with initial ready tasks
+        self._enqueue_ready_tasks(blackboard)
+
+        futures: Dict[Future, TaskNode] = {}
+        futures_lock = threading.Lock()
+
+        while not self._stop_event.is_set():
+            # Session circuit breaker
+            if meta is not None and meta.llm_wall_time >= SESSION_LLM_BUDGET_SECS:
+                _log(
+                    f"session budget reached ({meta.llm_wall_time:.1f}s) "
+                    "— stopping new tasks"
                 )
-                with lock:
-                    futures[future] = task
-
-        _submit_ready()
-
-        while True:
-            with lock:
-                remaining = dict(futures)
-            if not remaining:
                 break
-            done_set = concurrent.futures.wait(
-                list(remaining.keys()),
+
+            job = self._pop_next_job_with_aging()
+            if job is None:
+                break  # no more tasks
+
+            task = job.task
+
+            # Submit task execution into pool
+            future = self._pool.submit(
+                self._run_task,
+                task,
+                blackboard,
+                request,
+                on_task_start,
+                on_task_done,
+                on_task_failed,
+            )
+            with futures_lock:
+                futures[future] = task
+
+            # Drain completed futures and enqueue any new ready tasks
+            done_set, _ = concurrent.futures.wait(
+                list(futures.keys()),
+                timeout=0.1,
                 return_when=concurrent.futures.FIRST_COMPLETED,
-            ).done
+            )
             for f in done_set:
-                with lock:
-                    futures.pop(f, None)
+                t = None
+                with futures_lock:
+                    t = futures.pop(f, None)
                 try:
                     f.result()
                 except Exception as e:
                     _log(f"task future raised: {e}")
-            _submit_ready()
+                    if meta is not None:
+                        meta.failed_tasks += 1
+
+            # New ready tasks may appear as DAG updates
+            self._enqueue_ready_tasks(blackboard)
+
+        # Optionally drain remaining futures
+        for f in list(futures.keys()):
+            try:
+                f.result()
+            except Exception:
+                pass
 
     def stop(self) -> None:
         self._stop_event.set()
 
+    # ── Heap management with aging ────────────────────────────
+    def _enqueue_ready_tasks(self, blackboard: DeptBlackboard) -> None:
+        """
+        Push all currently ready tasks into the heap
+        (idempotent: won't duplicate by id).
+        """
+        ready = blackboard.dag.get_ready_tasks()
+        if not ready:
+            return
+
+        # Track already-enqueued task ids
+        existing_ids = set()
+        with self._heap_lock:
+            for job in self._heap:
+                existing_ids.add(job.task.id)
+
+        for task in ready:
+            if task.id in existing_ids or task.status != TaskStatus.READY:
+                continue
+            job = LLMJob.from_task(task)
+            with self._heap_lock:
+                heapq.heappush(self._heap, job)
+
+    def _pop_next_job_with_aging(self) -> Optional[LLMJob]:
+        """
+        Pop the next job using base priority + simple aging.
+        Older jobs get a small priority boost to avoid starvation.
+        """
+        with self._heap_lock:
+            if not self._heap:
+                return None
+
+            now = time.time()
+            # Compute effective priority on the fly
+            best_idx = 0
+            best_score = None
+
+            for idx, job in enumerate(self._heap):
+                wait_minutes = max((now - job.enqueue_time) / 60.0, 0.0)
+                # Lower is better: base priority minus aging boost
+                effective = job.priority - 0.1 * wait_minutes
+                if best_score is None or effective < best_score:
+                    best_score = effective
+                    best_idx = idx
+
+            # Pop chosen job
+            self._heap[0], self._heap[best_idx] = self._heap[best_idx], self._heap[0]
+            job = heapq.heappop(self._heap)
+            return job
+
     # ── Internal: task execution ──────────────────────────────
     def _run_task(
-        self, task: TaskNode, blackboard: DeptBlackboard, request: str,
-        on_start: Optional[Callable], on_done: Optional[Callable], on_failed: Optional[Callable],
+        self,
+        task: TaskNode,
+        blackboard: DeptBlackboard,
+        request: str,
+        on_start: Optional[Callable],
+        on_done: Optional[Callable],
+        on_failed: Optional[Callable],
     ) -> None:
         task_id = task.id
         _log(f"_run_task START | task={task_id} sub={task.sub_task[:40]}")
@@ -299,29 +421,45 @@ class LLMQueue:
         mgr.register_model(self.model)
         mgr.inc_threads()
 
-        if on_start:
-            try: on_start(task)
-            except Exception: pass
+        meta = getattr(blackboard, "meta", None)
 
+        if on_start:
+            try:
+                on_start(task)
+            except Exception:
+                pass
+
+        start_ts = time.time()
         try:
             context = _build_task_context(task, blackboard, request)
-            stm     = getattr(blackboard, "stm", None)
+            stm = getattr(blackboard, "stm", None)
             context = self._build_enriched_prompt(
-                base_prompt=context, dept=task.dept, stm=stm, task_context=task.sub_task,
+                base_prompt=context,
+                dept=task.dept,
+                stm=stm,
+                task_context=task.sub_task,
             )
 
             output = self._run_with_semaphore(task, context, blackboard)
-            score  = _fast_score(output, task)
+            score = _fast_score(output, task)
+
+            # Update session metrics
+            if meta is not None:
+                meta.llm_calls += 1
+                meta.llm_wall_time += max(time.time() - start_ts, 0.0)
 
             if stm and output:
                 try:
                     stm.write(
-                        task_id=task.id, sub_task=task.sub_task, output=output,
+                        task_id=task.id,
+                        sub_task=task.sub_task,
+                        output=output,
                         metadata={"score": str(score), "dept": task.dept},
                     )
                 except Exception as e:
                     _log(f"stm write failed (non-fatal): {e}")
 
+            # Async vault write
             self._pool.submit(self._write_to_vault, task, output, score, blackboard)
 
             blackboard.task_done(task_id, output, score)
@@ -329,8 +467,10 @@ class LLMQueue:
             _log(f"_run_task DONE | task={task_id} score={score}")
 
             if on_done:
-                try: on_done(task, score)
-                except Exception: pass
+                try:
+                    on_done(task, score)
+                except Exception:
+                    pass
 
         except Exception as e:
             tb = traceback.format_exc()
@@ -338,13 +478,16 @@ class LLMQueue:
             traceback.print_exc()
             _log(f"_run_task FAILED | task={task_id} error={e}\n{tb}")
             blackboard.task_failed(task_id, str(e))
+            if meta is not None:
+                meta.failed_tasks += 1
             mgr.record_task(success=False)
             if on_failed:
-                try: on_failed(task, str(e))
-                except Exception: pass
+                try:
+                    on_failed(task, str(e))
+                except Exception:
+                    pass
 
         finally:
-            # C14 FIX: always release — was missing from failure path in original
             mgr.release_model(self.model)
             mgr.dec_threads()
 
@@ -372,12 +515,18 @@ class LLMQueue:
         return "\n\n".join(sections)
 
     def _run_with_semaphore(
-        self, task: TaskNode, context: str, blackboard: DeptBlackboard,
+        self,
+        task: TaskNode,
+        context: str,
+        blackboard: DeptBlackboard,
     ) -> str:
         _log(f"waiting for LLM semaphore | task={task.id}")
-        acquired = self._semaphore.acquire(timeout=600)
+        timeout = _get_task_timeout_secs(task)
+        acquired = self._semaphore.acquire(timeout=timeout)
         if not acquired:
-            raise TimeoutError(f"Task {task.id} waited >600s for LLM slot — aborting")
+            raise TimeoutError(
+                f"Task {task.id} waited >{timeout}s for LLM slot — aborting"
+            )
         _log(f"semaphore acquired | task={task.id}")
         try:
             try:
@@ -396,37 +545,37 @@ class LLMQueue:
             _log(f"semaphore released | task={task.id}")
 
     def _write_to_vault(
-        self, task: TaskNode, output: str, score: float, blackboard: DeptBlackboard,
+        self,
+        task: TaskNode,
+        output: str,
+        score: float,
+        blackboard: DeptBlackboard,
     ) -> None:
         try:
             from memory.clawvault import store_lesson
-            # L14 FIX: getattr with default 0 since task.duration may not exist
             duration = getattr(task, "duration", 0)
             store_lesson(
-                agent  = task.dept,
-                domain = task.dept,
-                lesson = (
+                agent=task.dept,
+                domain=task.dept,
+                lesson=(
                     f"Task: {task.sub_task}\n"
                     f"Score: {score}\n"
                     f"Duration: {duration}s\n"
                     f"Preview: {output[:400]}"
                 ),
-                run_id = blackboard.meta.session_id,
-                tags   = [task.dept, f"score_{int(score * 10)}"],
+                run_id=blackboard.meta.session_id,
+                tags=[task.dept, f"score_{int(score * 10)}"],
             )
             _log(f"vault write done | task={task.id}")
         except Exception as e:
             _log(f"vault write failed (non-fatal): {e}")
 
-    # L15 FIX: queue_depth no longer uses stale _heap
     def queue_depth(self) -> int:
-        try:
-            return sum(
-                1 for task in self._pool._threads
-                if task.is_alive()
-            )
-        except Exception:
-            return 0
+        with self._heap_lock:
+            return len(self._heap)
 
     def active_count(self) -> int:
-        return sum(1 for f in self._active_tasks.values() if not f.done())
+        # With this design, each queued job is also a future;
+        # caller can track it externally if needed.
+        # For now, we expose heap size as approximation.
+        return self.queue_depth()

@@ -52,7 +52,7 @@ if TYPE_CHECKING:
 # ── Runtime imports ───────────────────────────────────────────
 
 try:
-    from progress_display import NodeProgress
+    from core.progress_display import NodeProgress
     _PROGRESS_OK = True
 except ImportError:
     _PROGRESS_OK = False

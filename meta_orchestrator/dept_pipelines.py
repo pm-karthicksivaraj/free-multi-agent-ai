@@ -125,34 +125,39 @@ DEPT_PIPELINE_MAP: Dict[str, List[str]] = {
 # ══════════════════════════════════════════════════════════════
 
 DEPT_MODEL_MAP: Dict[str, str] = {
-
-    # ── Engineering ───────────────────────────────────────────
+    # ── Engineering (code-heavy) ─────────────────────────────
+    # Single coder model via Ollama
     "flutter":      "qwen2.5-coder:7b",
     "python":       "qwen2.5-coder:7b",
     "javascript":   "qwen2.5-coder:7b",
     "devops":       "qwen2.5-coder:7b",
     "security":     "qwen2.5-coder:7b",
-    "data":         "qwen3:8b",
-    "ml":           "qwen3:8b",
 
-    # ── Business ──────────────────────────────────────────────
+    # Data / ML use reasoning model rather than pure coder
+    "data":         "qwen3.5-9b-mlx",
+    "ml":           "qwen3.5-9b-mlx",
+
+    # ── Business (reasoning + some narrative) ────────────────
+    # Finance/analytics on Qwen 3.5 9B, narrative-heavy on Mistral/Phi
     "marketing":    "mistral:7b",
     "sales":        "mistral:7b",
-    "finance":      "qwen3:8b",
+    "finance":      "qwen3.5-9b-mlx",
     "hr":           "mistral:7b",
     "support":      "mistral:7b",
-    "accounting":   "qwen3:8b",
-    "itmanagement": "qwen3:8b",
-    "network":      "qwen3:8b",
-    "infraops":     "qwen3:8b",
+    "accounting":   "qwen3.5-9b-mlx",
+    "itmanagement": "qwen3.5-9b-mlx",
+    "network":      "qwen3.5-9b-mlx",
+    "infraops":     "qwen3.5-9b-mlx",
 
-    # ── Content ───────────────────────────────────────────────
+    # ── Content / docs ───────────────────────────────────────
+    # You can swap these to "phi4-mini:latest" if that’s your primary doc model
     "content":      "mistral:7b",
     "doc":          "mistral:7b",
 
-    # ── Fallback ──────────────────────────────────────────────
-    "generic":      "qwen3:8b",
+    # ── Fallback ─────────────────────────────────────────────
+    "generic":      "qwen3.5-9b-mlx",
 }
+
 
 
 # ══════════════════════════════════════════════════════════════

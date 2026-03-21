@@ -185,10 +185,8 @@ def _import_node(module_path: str, fn_name: str):
         return _stub
 
 
-# ============================================================
-# NODE IMPORTS
-# ============================================================
 _NODE_BASE = "engines.strategy_engine.nodes"
+
 
 router_node              = _import_node(f"{_NODE_BASE}.router_node",              "router_node")
 product_node             = _import_node(f"{_NODE_BASE}.product_node",             "product_node")
@@ -201,9 +199,8 @@ debugger_node            = _import_node(f"{_NODE_BASE}.debug_node",             
 autogen_node             = _import_node(f"{_NODE_BASE}.autogen_node",             "autogen_node")
 review_node              = _import_node(f"{_NODE_BASE}.review_node",              "review_node")
 security_node            = _import_node(f"{_NODE_BASE}.security_node",            "security_node")
-tester_node              = _import_node(f"{_NODE_BASE}.tester_node",              "tester_node")
-marketing_node           = _import_node(f"{_NODE_BASE}.marketing_node",           "marketing_node")
-doc_node                 = _import_node(f"{_NODE_BASE}.doc_node",                 "doc_node")
+tester_node              = _import_node(f"{_NODE_BASE}.tester_node",             "tester_node")
+
 design_node              = _import_node(f"{_NODE_BASE}.design_node",              "design_node")
 ux_design_node           = _import_node(f"{_NODE_BASE}.design_node",              "ux_design_node")
 ui_design_node           = _import_node(f"{_NODE_BASE}.design_node",              "ui_design_node")
@@ -212,14 +209,18 @@ automation_node          = _import_node(f"{_NODE_BASE}.automation_node",        
 performance_node         = _import_node(f"{_NODE_BASE}.automation_node",          "performance_node")
 devops_node              = _import_node(f"{_NODE_BASE}.devops_node",              "devops_node")
 sre_node                 = _import_node(f"{_NODE_BASE}.sre_node",                 "sre_node")
-support_node             = _import_node(f"{_NODE_BASE}.sre_node",                 "support_node")
-sales_node               = _import_node(f"{_NODE_BASE}.sales_node",               "sales_node")
-hr_node                  = _import_node(f"{_NODE_BASE}.hr_node",                  "hr_node")
-product_manager_node     = _import_node(f"{_NODE_BASE}.product_manager_node",     "product_manager_node")
+
 human_review_node        = _import_node(f"{_NODE_BASE}.human_review_node",        "human_review_node")
 compliance_reviewer_node = _import_node(f"{_NODE_BASE}.compliance_reviewer_node", "compliance_reviewer_node")
-finance_node             = _import_node(f"{_NODE_BASE}.finance_node",             "finance_node")
-
+from meta_orchestrator.nodes.department_node import (
+    marketing_node,
+    doc_node,
+    sales_node,
+    hr_node,
+    productmanager_node as product_manager_node,
+    support_node,
+    finance_node,
+)
 
 # ============================================================
 # PASSTHROUGH
@@ -255,7 +256,7 @@ def _get_request_category(state: BuildState) -> str:
     if state.get("request_category"):
         return state["request_category"]
     try:
-        from role_detector import detect_required_roles
+        from core.role_detector import detect_required_roles
         result = detect_required_roles(state.get("request", ""))
         return result.category.value
     except Exception:

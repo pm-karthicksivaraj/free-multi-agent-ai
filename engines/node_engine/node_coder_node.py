@@ -36,7 +36,7 @@ def node_coder_node(state: Dict[str, Any]) -> Dict[str, Any]:
 
     try:
         from core.model_manager import switch_for_agent, eject_after_agent
-        from progress_display import NodeProgress
+        from core.progress_display import NodeProgress
         from meta_orchestrator.state import BuildState, compute_error_hash
         from core.node_helpers import (
             _get_coder_llm, _parse_and_write_files,

@@ -7,44 +7,57 @@ providers:
     default_timeout: 90
 
 profiles:
-  intake_small:
+  # 1) Heavy planner / architect / strict reviewer  (Qwen3.5-9B-MLX, LM Studio)
+  planner_heavy:
     provider: lmstudio
-    model: qwen3-4b-thinking
-    max_tokens: 900
+    model: qwen3.5-9b-mlx
+    max_tokens: 4096
 
+  reviewer_strict:
+    provider: lmstudio
+    model: qwen3.5-9b-mlx
+    max_tokens: 2048
+
+  # 2) Coding / Dev / Infra / Security (Qwen2.5-Coder 7B, Ollama)
   coder_heavy:
     provider: ollama
     model: qwen2.5-coder:7b
     max_tokens: 4096
 
-  reviewer_strict:
-    provider: lmstudio
-    model: qwen3.5-9b
-    max_tokens: 2048
-
+  # 3) Docs / HR / Support (Phi-4-Mini, Ollama)
   doc_light:
     provider: ollama
-    model: phi4-mini
+    model: phi4-mini:latest
     max_tokens: 1536
 
-agents:
-  # Business / intake
-  seniorpm: intake_small
-  businessanalyst: intake_small
-  solutionarchitect: reviewer_strict
+  # 4) Marketing / Product copy (Mistral-7B-Instruct, LM Studio)
+  marketing_heavy:
+    provider: lmstudio
+    model: mistralai/mistral-7b-instruct-v0.3
+    max_tokens: 2048
 
-  # Dev
+
+agents:
+  # Business / planning / architecture
+  seniorpm: planner_heavy
+  businessanalyst: planner_heavy
+  solutionarchitect: planner_heavy
+
+  # Dev / Infra / Security
   seniorfrontend: coder_heavy
   seniorbackend: coder_heavy
   seniorfullstack: coder_heavy
   seniormobile: coder_heavy
+  seniordevops: coder_heavy
 
   # QA / Review
   seniorqa: reviewer_strict
 
-  # Docs / Marketing
+  # Docs / Marketing / Product
   technicalwriter: doc_light
-  seniormarketing: doc_light
+  seniormarketing: marketing_heavy
+  productmanager: marketing_heavy
+
 
 domains:
   flutter:
@@ -52,8 +65,8 @@ domains:
       - seniorpm
       - businessanalyst
       - solutionarchitect
-      - seniorux
-      - seniorui
+      - seniorux        # handled by router/persona → maps to design persona
+      - seniorui        # same as above
       - seniormobile
       - seniorqa
       - seniordevops
@@ -74,7 +87,8 @@ domains:
       - seniorpm
       - seniormarketing
       - technicalwriter
-    default_profile: doc_light
+      - productmanager
+    default_profile: marketing_heavy
 
   DEFAULT:
     team:
