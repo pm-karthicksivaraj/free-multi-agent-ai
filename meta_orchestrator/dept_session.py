@@ -1,35 +1,7 @@
 # ============================================================
-# meta_orchestrator/dept_session.py — v2
+# meta_orchestrator/dept_session.py — v3
 #
 # Full dept session lifecycle orchestrator.
-#
-# Ties together:
-#   DeptSupervisor        → decomposes request into TaskDAG
-#   DeptBlackboard        → shared thread-safe state
-#   LLMQueue              → priority scheduler + semaphore
-#   DeptBoardView         → Rich Live terminal dashboard
-#   DeptShortTermMemory   → Chroma per-session task context
-#   MergerAgent           → bundles multi-task outputs
-#   ClawVault             → persists lessons + session summary
-#
-# Lifecycle:
-#   1. load()       → load dept context (persona, model, pipeline)
-#   2. start()      → print welcome banner + dept info
-#   3. run(request) → decompose → plan → execute → merge → score
-#   4. close()      → board stop → STM clear → eject → queue stop
-#
-# Shutdown order in close() matters:
-#   board_view.stop()      → kill Rich Live thread first
-#   stm.clear()            → free Chroma embeddings
-#   eject_after_agent()    → free Ollama VRAM
-#   queue.stop()           → drain thread pool
-#   resource_manager       → reset RAM counters
-#
-# Design rules:
-#   - Never raises to caller — all errors caught + logged
-#   - Always produces output even on partial failure
-#   - Rich live display updates in real time
-#   - ClawVault write happens in background thread
 # ============================================================
 from __future__ import annotations
 
@@ -38,9 +10,9 @@ import re
 import sys
 import time
 import threading
-import traceback
 from typing import Any, Dict, List, Optional
 
+from dept_pipelines import DEPT_PIPELINE_MAP
 
 # ── Path setup ────────────────────────────────────────────────
 _HERE         = os.path.dirname(os.path.abspath(__file__))
@@ -62,12 +34,12 @@ except ImportError:
     console = None
 
 # ── Internal imports ──────────────────────────────────────────
-from meta_orchestrator.task_dag              import TaskNode, TaskStatus
-from meta_orchestrator.dept_blackboard       import DeptBlackboard
-from meta_orchestrator.dept_supervisor       import DeptSupervisor
-from meta_orchestrator.llm_queue             import LLMQueue
+from meta_orchestrator.task_dag               import TaskNode, TaskStatus
+from meta_orchestrator.dept_blackboard        import DeptBlackboard
+from meta_orchestrator.dept_supervisor        import DeptSupervisor
+from meta_orchestrator.llm_queue              import LLMQueue
 from meta_orchestrator.dept_short_term_memory import DeptShortTermMemory
-from meta_orchestrator.dept_board_view       import DeptBoardView
+from meta_orchestrator.dept_board_view        import DeptBoardView
 
 
 # ══════════════════════════════════════════════════════════════
@@ -87,6 +59,7 @@ def _print(msg: str, style: str = "") -> None:
         console.print(msg, style=style or None)
     else:
         print(msg)
+
 
 # ── Short key → departments.yaml full key ─────────────────────
 _DEPT_SHORT_MAP: Dict[str, str] = {
@@ -111,21 +84,12 @@ _DEPT_SHORT_MAP: Dict[str, str] = {
 # DEPT CONFIG LOADER
 # ══════════════════════════════════════════════════════════════
 
-
 def _load_dept_config(dept: str) -> Dict[str, Any]:
     """
     Load pipeline, model, persona, rubric for a dept.
-
-    Source priority:
-      1. config/departments.yaml + config/models.yaml   ← your YAML files
-      2. Hardcoded fallback                             ← if YAML missing/incomplete
-
-    dept arg = short key (e.g. "python", "flutter", "devops")
-    mapped to departments.yaml full key via _DEPT_SHORT_MAP.
     """
     dept_key = _DEPT_SHORT_MAP.get(dept, dept)
 
-    # ── 1. Load YAML files ────────────────────────────────────
     dept_data:   Dict[str, Any] = {}
     models_data: Dict[str, Any] = {}
     yaml_ok = False
@@ -148,7 +112,7 @@ def _load_dept_config(dept: str) -> Dict[str, Any]:
     except Exception:
         pass
 
-    # ── 2. Resolve model ──────────────────────────────────────
+    # Model
     if yaml_ok:
         profile_name = dept_data.get("default_model_profile", "coder_heavy")
         profile      = (models_data.get("profiles") or {}).get(profile_name, {})
@@ -172,7 +136,7 @@ def _load_dept_config(dept: str) -> Dict[str, Any]:
         }
         model = _MODEL_MAP.get(dept, "qwen3:8b")
 
-    # ── 3. Resolve pipeline ───────────────────────────────────
+    # Pipeline (legacy; kept for banner display)
     if yaml_ok and dept_data.get("pipeline"):
         pipeline = dept_data["pipeline"]
     else:
@@ -194,38 +158,30 @@ def _load_dept_config(dept: str) -> Dict[str, Any]:
         }
         pipeline = _PIPELINE_MAP.get(dept, ["product", "department", "doc"])
 
-    # ── 4. Resolve rubric path + md_key ──────────────────────
+    # Rubric / persona
     rubric_path: Optional[str] = None
-    md_key = dept_key   # default fallback
+    md_key = dept_key
 
     try:
         prompt_file = dept_data.get("prompt_file", "") if yaml_ok else ""
-
         if prompt_file:
-            # e.g. "prompts/department_finance.md" → full path
             full_path = os.path.join(_PROJECT_ROOT, prompt_file)
             if os.path.exists(full_path):
                 rubric_path = full_path
-                # derive md_key: "prompts/department_finance.md" → "finance"
                 base   = os.path.basename(prompt_file)
                 md_key = base.replace("department_", "").replace(".md", "")
 
         if not rubric_path:
-            # Fallback: skills/<dept>/SKILL.md
-            skill_file = os.path.join(
-                _PROJECT_ROOT, "skills", dept, "SKILL.md"
-            )
+            skill_file = os.path.join(_PROJECT_ROOT, "skills", dept, "SKILL.md")
             if os.path.exists(skill_file):
                 rubric_path = skill_file
     except Exception:
         pass
 
-    # ── 5. Resolve persona id ─────────────────────────────────
     persona_id = "general"
     try:
         from meta_orchestrator.persona_manager import select_department_persona
         dummy_state: Dict[str, Any] = {"domain": dept, "request": ""}
-        # Pass dept_key (full key) not dept (short key)
         persona    = select_department_persona(dummy_state, department=dept_key)
         persona_id = persona.role_id
     except Exception:
@@ -245,7 +201,6 @@ def _load_dept_config(dept: str) -> Dict[str, Any]:
     }
 
 
-
 # ══════════════════════════════════════════════════════════════
 # MERGER AGENT
 # ══════════════════════════════════════════════════════════════
@@ -257,11 +212,6 @@ def _run_merger(
     model:      str,
     session_id: str,
 ) -> str:
-    """
-    Single task  → return its output directly (no LLM call).
-    Multi task   → LLM call that weaves all outputs into one
-                   coherent final deliverable.
-    """
     if not outputs:
         return "No outputs were produced in this session."
 
@@ -306,26 +256,21 @@ def _run_merger(
 class DeptSession:
     """
     Full dept session lifecycle.
-
-    Usage in main.py:
-        session = DeptSession(dept="finance")
-        session.load()
-        session.start()
-        while True:
-            request = input("> ").strip()
-            if not request:
-                break
-            result = session.run(request)
-            print(result["final_output"])
-        session.close()
     """
 
-    def __init__(self, dept: str) -> None:
-        self.dept              = dept.lower().strip()
+    def _get_session_pipeline(self) -> List[str]:
+        """
+        Return the full session-level pipeline for this dept from DEPT_PIPELINE_MAP.
+        Example (flutter):
+          ["product","architect","design","planner",
+           "coder","post_coder_hook","self_eval",
+           "validate","analyze","doc"]
+        """
+        return DEPT_PIPELINE_MAP.get(self.dept, DEPT_PIPELINE_MAP.get("generic", []))
 
-        # ── All attributes pre-declared as None ───────────────
-        # Guarantees close() is always safe even if run() was
-        # never called or raised before assignments completed.
+    def __init__(self, dept: str) -> None:
+        self.dept = dept.lower().strip()
+
         self._cfg:             Optional[Dict[str, Any]]      = None
         self._board:           Optional[DeptBlackboard]      = None
         self._board_view:      Optional[DeptBoardView]       = None
@@ -379,15 +324,6 @@ class DeptSession:
     def run(self, request: str) -> Dict[str, Any]:
         """
         Execute a full request in this dept session.
-
-        Returns:
-            final_output  → merged string output
-            tasks         → list of TaskNode
-            stats         → session stats dict
-            avg_score     → float 0.0–1.0
-            artifacts     → list of file paths written
-            warnings      → list of warning strings
-            elapsed       → total wall-clock seconds
         """
         if not self._cfg:
             self.load()
@@ -413,10 +349,12 @@ class DeptSession:
             model = cfg["model"],
         )
 
-        # ── Short-term memory scoped to this session ──────────
-        self._stm = DeptShortTermMemory(self._board.meta.session_id)
+        # Short-term memory
+        self._stm = DeptShortTermMemory(
+            session_id=self._board.meta.session_id,
+            dept=self.dept,
+        )
         self._board.stm = self._stm
-
 
         # ── Decompose request → TaskDAG ───────────────────────
         _print("\n[bold cyan]🔍 Analyzing request...[/bold cyan]")
@@ -477,23 +415,18 @@ class DeptSession:
         completed_outputs = self._board.get_completed_outputs()
         stats             = self._board.stats()
 
-        # ── Derive session status from task results ───────────
-        # Expect stats to provide at least: total, done, failed, avg_score
+        # ── Derive session status ─────────────────────────────
         tasks_total  = stats.get("total", stats.get("total_tasks", 0))
         tasks_done   = stats.get("done", 0)
         tasks_failed = stats.get("failed", 0)
         avg_score    = stats.get("avg_score", 0.0)
 
-        # If your TaskNode state exposes per-task build_status / done, you can
-        # optionally tighten this further:
         any_invalid = False
         for task in self._board.dag.all_tasks():
             s = getattr(task, "state", {}) or {}
-            # build_status coming from validation/review nodes
             bs = s.get("build_status", "")
             d  = s.get("done", False)
             if bs.startswith("validation_") or bs.startswith("review_"):
-                # treat explicit validation/review failures as invalid
                 if bs not in ("validated", "success") or not d:
                     any_invalid = True
                     break
@@ -530,7 +463,6 @@ class DeptSession:
                 )
 
         # ── Stop board view ───────────────────────────────────
-        # Optionally pass session_status into the board view stats
         stats["session_status"] = session_status
         self._board_view.stop(stats=stats)
 
@@ -541,8 +473,6 @@ class DeptSession:
 
         # ── Print result panel ────────────────────────────────
         elapsed = round(time.time() - start_time, 1)
-        # You can update _print_result to read stats["session_status"]
-        # and color the panel accordingly.
         self._print_result(stats, elapsed, output_path)
 
         # ── Background vault write ────────────────────────────
@@ -568,53 +498,36 @@ class DeptSession:
             "elapsed":      elapsed,
         }
 
-
     # ── Step 4 ────────────────────────────────────────────────
 
     def close(self) -> None:
-        """
-        Graceful shutdown.
-
-        Order matters:
-          1. board_view.stop()      → kill Rich Live thread first
-                                      (prevents garbled terminal output)
-          2. stm.clear()            → free Chroma embeddings before
-                                      model eject competes for RAM
-          3. eject_after_agent()    → free Ollama VRAM
-          4. queue.stop()           → drain thread pool
-          5. resource_manager       → reset RAM counters
-        """
+        """Graceful shutdown."""
         _print(f"\n[dim]Closing {self.dept.upper()} session...[/dim]")
 
-        # 1. Stop Live board
         if getattr(self, "_board_view", None):
             try:
                 self._board_view.stop()
             except Exception as e:
                 _log(f"board_view.stop error (non-fatal): {e}")
 
-        # 2. Clear short-term memory
         if getattr(self, "_stm", None):
             try:
                 self._stm.clear()
             except Exception as e:
                 _log(f"stm.clear error (non-fatal): {e}")
 
-        # 3. Eject model
         try:
             from core.model_manager import eject_after_agent
             eject_after_agent(self.dept)
         except Exception as e:
             _log(f"eject_after_agent error (non-fatal): {e}")
 
-        # 4. Stop queue thread pool
         if getattr(self, "_queue", None):
             try:
                 self._queue.stop()
             except Exception as e:
                 _log(f"queue.stop error (non-fatal): {e}")
 
-        # 5. Release resource manager counters
         try:
             from core.dept_resource_manager import DeptResourceManager
             if self._cfg:
@@ -634,7 +547,6 @@ class DeptSession:
         content: str,
         request: str,
     ) -> Optional[str]:
-        """Write final merged output to output/ directory."""
         if not content:
             return None
 
@@ -674,7 +586,6 @@ class DeptSession:
         output:  str,
         stats:   Dict[str, Any],
     ) -> None:
-        """Background thread — persist session summary to ClawVault."""
         try:
             from memory.clawvault import store_lesson
             store_lesson(
@@ -703,13 +614,10 @@ class DeptSession:
         elapsed:     float,
         output_path: Optional[str],
     ) -> None:
-        """Print final Rich result panel after board view stops."""
-
         session_status = stats.get("session_status", "")
         failed         = stats.get("failed", 0)
         avg_score      = stats.get("avg_score")
 
-        # Derive status if not already set by run()
         if not session_status:
             if failed > 0:
                 session_status = "FAILED"
@@ -726,7 +634,6 @@ class DeptSession:
             )
             return
 
-        # ── Panel colour + title based on session_status ──────────
         if session_status == "SUCCESS":
             border_style = "green"
             title        = "[bold green]✦ SESSION COMPLETE — SUCCESS ✦[/bold green]"
@@ -735,7 +642,7 @@ class DeptSession:
             border_style = "yellow"
             title        = "[bold yellow]⚠  SESSION COMPLETE — WITH WARNINGS ⚠[/bold yellow]"
             status_line  = "[bold yellow]⚠  Build passed but avg score below threshold[/bold yellow]"
-        else:  # FAILED
+        else:
             border_style = "red"
             title        = "[bold red]✦ SESSION FAILED ✦[/bold red]"
             status_line  = "[bold red]❌ One or more tasks failed validation or review[/bold red]"
@@ -758,13 +665,11 @@ class DeptSession:
                 f"[bold]LLM[/bold]       : {llm_time}s over {llm_calls} calls"
             )
 
-
         if stats.get("artifacts", 0) > 1:
             lines.append(
                 f"[bold]Artifacts[/bold] : {stats['artifacts']} files written"
             )
 
-        # ── If FAILED, show what failed ───────────────────────────
         if session_status == "FAILED":
             failed_tasks = [
                 t for t in self._board.dag.all_tasks()
@@ -786,13 +691,11 @@ class DeptSession:
             border_style = border_style,
         ))
 
-
     def _error_result(
         self,
         msg:        str,
         start_time: float,
     ) -> Dict[str, Any]:
-        """Return a safe error dict — never raises."""
         _print(f"[red]❌ {msg}[/red]")
         _log(f"error_result: {msg}")
         return {
@@ -804,4 +707,3 @@ class DeptSession:
             "warnings":     [msg],
             "elapsed":      round(time.time() - start_time, 1),
         }
-
