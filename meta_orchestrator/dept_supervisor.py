@@ -1,5 +1,5 @@
 # ============================================================
-# meta_orchestrator/dept_supervisor.py — v1
+# meta_orchestrator/dept_supervisor.py — v2
 #
 # The "Team Lead" agent for each dept session.
 #
@@ -7,18 +7,15 @@
 #   1. Receive raw user request (may be multi-task)
 #   2. Call LLM once to decompose into sub-tasks
 #   3. Detect dependencies between sub-tasks
-#   4. Build TaskNode list with priorities + pipelines
+#   4. Build TaskNode list with priorities + per-task pipelines
 #   5. Load into DeptBlackboard.dag via add_many()
 #
-# Design principles:
-#   - ONE LLM call only (cheap, fast, qwen3:8b)
-#   - Falls back to single-task if decomposition fails
-#   - Never crashes the session — always returns ≥1 task
-#   - Pipeline per task chosen from DEPT_PIPELINE_MAP
-#     (imported from dept_pipelines.py in project root)
-#
-# Called by:
-#   dept_session.py → after user types request
+# Design changes in v2:
+#   - DEPT_PIPELINE_MAP now treated as SESSION-LEVEL pipeline
+#     (product/architect/design/planner/validate/doc run once)
+#   - Each TaskNode.sub_pipeline contains only the CODER-PHASE
+#     nodes for that task (e.g. ["coder","post_coder_hook","self_eval"])
+#   - Avoids running product/planner/validate/doc for every sub-task
 # ============================================================
 from __future__ import annotations
 
@@ -30,7 +27,7 @@ import traceback
 from typing import Any, Dict, List, Optional, Tuple
 
 # ── Path setup ────────────────────────────────────────────────
-_HERE        = os.path.dirname(os.path.abspath(__file__))
+_HERE         = os.path.dirname(os.path.abspath(__file__))
 _PROJECT_ROOT = os.path.abspath(os.path.join(_HERE, ".."))
 for _p in (_PROJECT_ROOT, _HERE):
     if _p not in sys.path:
@@ -38,7 +35,6 @@ for _p in (_PROJECT_ROOT, _HERE):
 
 from meta_orchestrator.task_dag import TaskDAG, TaskNode, TaskStatus
 from meta_orchestrator.dept_blackboard import DeptBlackboard
-
 
 # ── Logging helper ────────────────────────────────────────────
 
@@ -48,7 +44,6 @@ def _log(msg: str) -> None:
         log_to_file(f"[dept_supervisor] {msg}")
     except Exception:
         pass
-
 
 # ── LLM helper ────────────────────────────────────────────────
 
@@ -67,10 +62,19 @@ def _get_llm():
         except ImportError as e:
             raise RuntimeError(f"dept_supervisor: no LLM available: {e}") from e
 
-
-# ── Pipeline map ──────────────────────────────────────────────
+# ── Pipeline map (session-level) ──────────────────────────────
 
 def _get_pipeline_map() -> Dict[str, List[str]]:
+    """
+    Return DEPT_PIPELINE_MAP from dept_pipelines.
+
+    IMPORTANT:
+      - This is the SESSION-LEVEL pipeline, e.g.
+        ["product","architect","design","planner","coder","post_coder_hook",
+         "self_eval","validate","analyze","doc"] for flutter.
+      - DeptSupervisor only uses it to derive a PER-TASK sub_pipeline
+        (coder-phase nodes) for each TaskNode.
+    """
     try:
         from dept_pipelines import DEPT_PIPELINE_MAP
         return DEPT_PIPELINE_MAP
@@ -91,6 +95,49 @@ def _get_pipeline_map() -> Dict[str, List[str]]:
             "support":   ["product", "department", "doc"],
         }
 
+def _derive_task_sub_pipeline(dept: str, full_pipeline: List[str]) -> List[str]:
+    """
+    Given the full session pipeline for a dept, return the per-task
+    sub_pipeline for a single TaskNode.
+
+    Code depts:
+      - Keep only coder-phase nodes, e.g.
+        ["coder","post_coder_hook","self_eval"]
+      - Validation and doc nodes run ONCE at session-level.
+
+    Content/business depts:
+      - Keep ["department","doc"] or ["department"].
+    """
+    # Identify coder-phase nodes in the full pipeline
+    if "coder" in full_pipeline:
+        # Everything from first "coder" up to (but not including) "validate"/"analyze"/"doc"
+        start_idx = full_pipeline.index("coder")
+        tail = full_pipeline[start_idx:]
+        cut_at = len(tail)
+        for stop in ("validate", "analyze", "doc"):
+            if stop in tail:
+                cut_at = min(cut_at, tail.index(stop))
+        sub = tail[:cut_at]
+        # Reasonable default if too short
+        if not sub:
+            sub = ["coder"]
+        return sub
+
+    # Non-code / department-style pipelines
+    if "department" in full_pipeline:
+        # Usually ["product","department","doc"] → per-task just department/doc
+        start_idx = full_pipeline.index("department")
+        tail = full_pipeline[start_idx:]
+        # keep at most department + doc
+        sub: List[str] = []
+        for node in tail:
+            sub.append(node)
+            if node == "doc":
+                break
+        return sub or ["department"]
+
+    # Fallback: if we can't reason about it, just pass the full pipeline
+    return full_pipeline
 
 # ── Token estimator ───────────────────────────────────────────
 
@@ -123,7 +170,6 @@ def _estimate_tokens(sub_task: str) -> int:
             return est
     return 1500   # default
 
-
 # ── Priority heuristic ────────────────────────────────────────
 
 def _assign_priority(sub_task: str, dependencies: List[str]) -> int:
@@ -140,7 +186,6 @@ def _assign_priority(sub_task: str, dependencies: List[str]) -> int:
     if any(k in low for k in ("package", "bundle", "merge", "compile", "combine")):
         return 3
     return 2
-
 
 # ── Decomposition prompt ──────────────────────────────────────
 
@@ -167,31 +212,31 @@ INSTRUCTIONS:
    Bad:   "I need you to please generate a report for fiscal year 2025"
 
 OUTPUT FORMAT — respond with ONLY valid JSON, nothing else:
-{{
+{
   "tasks": [
-    {{
+    {
       "id": "t1",
       "sub_task": "<short action-oriented description>",
       "dependencies": [],
       "priority": 1,
       "estimated_tokens": 2500
-    }},
-    {{
+    },
+    {
       "id": "t2",
       "sub_task": "<short action-oriented description>",
       "dependencies": [],
       "priority": 2,
       "estimated_tokens": 1200
-    }},
-    {{
+    },
+    {
       "id": "t3",
       "sub_task": "Package t1 and t2 outputs into final deliverable",
       "dependencies": ["t1", "t2"],
       "priority": 3,
       "estimated_tokens": 600
-    }}
+    }
   ]
-}}
+}
 
 RULES:
 - Return ONLY the JSON block above — no explanation, no markdown fences
@@ -202,7 +247,6 @@ RULES:
 - Max 6 tasks — if request needs more, group related items
 - If single task: return exactly 1 task with empty dependencies
 """
-
 
 # ── JSON extractor ────────────────────────────────────────────
 
@@ -235,7 +279,6 @@ def _extract_json(raw: str) -> Optional[Dict[str, Any]]:
 
     return None
 
-
 # ── Task builder ──────────────────────────────────────────────
 
 def _build_task_nodes(
@@ -247,9 +290,16 @@ def _build_task_nodes(
     Convert raw LLM JSON task dicts into TaskNode objects.
     Maps LLM-generated IDs (t1, t2…) to real uuid hex IDs.
     Resolves dependency references accordingly.
+
+    IMPORTANT:
+      - Uses DEPT_PIPELINE_MAP[dept] as the SESSION pipeline.
+      - Derives per-task sub_pipeline via _derive_task_sub_pipeline().
     """
-    pipeline = pipeline_map.get(dept, pipeline_map.get("generic",
-                                ["product", "department", "doc"]))
+    full_pipeline = pipeline_map.get(
+        dept,
+        pipeline_map.get("generic", ["product", "department", "doc"]),
+    )
+    task_sub_pipeline = _derive_task_sub_pipeline(dept, full_pipeline)
 
     # Map LLM task ids (t1, t2…) → real TaskNode ids
     id_map: Dict[str, str] = {}
@@ -257,20 +307,22 @@ def _build_task_nodes(
 
     # First pass — create nodes, assign real IDs
     for raw in raw_tasks:
+        sub_task = str(raw.get("sub_task", "unnamed task"))
         node = TaskNode(
-            sub_task         = str(raw.get("sub_task", "unnamed task")),
+            sub_task         = sub_task,
             dept             = dept,
-            sub_pipeline     = pipeline,
+            sub_pipeline     = task_sub_pipeline,
             dependencies     = [],          # filled in second pass
             priority         = int(raw.get("priority", 2)),
-            estimated_tokens = int(raw.get("estimated_tokens",
-                                  _estimate_tokens(raw.get("sub_task", "")))),
+            estimated_tokens = int(
+                raw.get("estimated_tokens", _estimate_tokens(sub_task))
+            ),
         )
         llm_id = str(raw.get("id", f"t{len(nodes)+1}"))
         id_map[llm_id] = node.id
         nodes.append(node)
 
-    # Second pass — resolve dependency IDs
+    # Second pass — resolve dependency IDs and adjust priorities
     for raw, node in zip(raw_tasks, nodes):
         raw_deps = raw.get("dependencies", [])
         real_deps = [id_map[d] for d in raw_deps if d in id_map]
@@ -281,7 +333,6 @@ def _build_task_nodes(
             node.priority = 3
 
     return nodes
-
 
 # ── Fallback — single task ────────────────────────────────────
 
@@ -294,16 +345,20 @@ def _single_task_fallback(
     Used when LLM decomposition fails or returns invalid JSON.
     Wraps the entire request as one TaskNode.
     """
-    pipeline = pipeline_map.get(dept, ["product", "department", "doc"])
-    return [TaskNode(
-        sub_task         = request[:120],
-        dept             = dept,
-        sub_pipeline     = pipeline,
-        dependencies     = [],
-        priority         = 2,
-        estimated_tokens = _estimate_tokens(request),
-    )]
-
+    full_pipeline = pipeline_map.get(
+        dept, pipeline_map.get("generic", ["product", "department", "doc"])
+    )
+    sub_pipeline = _derive_task_sub_pipeline(dept, full_pipeline)
+    return [
+        TaskNode(
+            sub_task         = request[:120],
+            dept             = dept,
+            sub_pipeline     = sub_pipeline,
+            dependencies     = [],
+            priority         = 2,
+            estimated_tokens = _estimate_tokens(request),
+        )
+    ]
 
 # ══════════════════════════════════════════════════════════════
 # PUBLIC API
@@ -315,7 +370,7 @@ class DeptSupervisor:
 
     Usage:
         supervisor = DeptSupervisor(dept="finance", model="qwen3:8b")
-        supervisor.decompose(request, blackboard)
+        tasks = supervisor.decompose(request, blackboard)
         # blackboard.dag now populated and ready
     """
 
@@ -342,7 +397,7 @@ class DeptSupervisor:
         _log(f"decompose START | dept={self.dept} request_len={len(request)}")
 
         try:
-            from core.model_manager import switch_for_agent, eject_after_agent
+            from core.model_manager import switch_for_agent
             switch_for_agent("planner")
         except Exception:
             pass
@@ -379,10 +434,11 @@ class DeptSupervisor:
                         f"Decomposition returned {len(raw_tasks)} tasks — "
                         "using single-task fallback"
                     )
-
             else:
                 _log("JSON parse failed → single task fallback")
-                blackboard.warn("Could not parse task decomposition — running as single task")
+                blackboard.warn(
+                    "Could not parse task decomposition — running as single task"
+                )
 
         except Exception as e:
             tb = traceback.format_exc()
@@ -410,16 +466,25 @@ class DeptSupervisor:
         """Print planned tasks to terminal before execution starts."""
         print("\n  ╔══════════════════════════════════════════╗")
         print(f"  ║  DEPT: {self.dept.upper():<34}║")
-        print(f"  ║  PLAN: {len(tasks)} sub-task(s) detected{' ' * (27 - len(str(len(tasks))))  }║")
+        print(
+            f"  ║  PLAN: {len(tasks)} sub-task(s) detected"
+            f"{' ' * (27 - len(str(len(tasks))))}║"
+        )
         print("  ╚══════════════════════════════════════════╝")
 
         for i, t in enumerate(tasks, 1):
             dep_str = ""
             if t.dependencies:
                 dep_str = f"  ← after {len(t.dependencies)} task(s)"
-            pri_label = {1: "🔴 HIGH", 2: "🟡 NORMAL", 3: "🟢 POST"}.get(t.priority, "")
+            pri_label = {
+                1: "🔴 HIGH",
+                2: "🟡 NORMAL",
+                3: "🟢 POST",
+            }.get(t.priority, "")
             print(f"\n  [{i}] {t.sub_task}")
-            print(f"       Priority : {pri_label}  |  ~{t.estimated_tokens:,} tokens{dep_str}")
+            print(
+                f"       Priority : {pri_label}  |  ~{t.estimated_tokens:,} tokens{dep_str}"
+            )
             print(f"       Pipeline : {' → '.join(t.sub_pipeline)}")
 
         print()
