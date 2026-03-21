@@ -1,0 +1,86 @@
+# config/models.yaml
+
+providers:
+  lmstudio:
+    default_timeout: 90
+  ollama:
+    default_timeout: 90
+
+profiles:
+  intake_small:
+    provider: lmstudio
+    model: qwen3-4b-thinking
+    max_tokens: 900
+
+  coder_heavy:
+    provider: ollama
+    model: qwen2.5-coder:7b
+    max_tokens: 4096
+
+  reviewer_strict:
+    provider: lmstudio
+    model: qwen3.5-9b
+    max_tokens: 2048
+
+  doc_light:
+    provider: ollama
+    model: phi4-mini
+    max_tokens: 1536
+
+agents:
+  # Business / intake
+  seniorpm: intake_small
+  businessanalyst: intake_small
+  solutionarchitect: reviewer_strict
+
+  # Dev
+  seniorfrontend: coder_heavy
+  seniorbackend: coder_heavy
+  seniorfullstack: coder_heavy
+  seniormobile: coder_heavy
+
+  # QA / Review
+  seniorqa: reviewer_strict
+
+  # Docs / Marketing
+  technicalwriter: doc_light
+  seniormarketing: doc_light
+
+domains:
+  flutter:
+    team:
+      - seniorpm
+      - businessanalyst
+      - solutionarchitect
+      - seniorux
+      - seniorui
+      - seniormobile
+      - seniorqa
+      - seniordevops
+    default_profile: coder_heavy
+
+  backend:
+    team:
+      - seniorpm
+      - businessanalyst
+      - solutionarchitect
+      - seniorbackend
+      - seniorqa
+      - seniordevops
+    default_profile: coder_heavy
+
+  marketing:
+    team:
+      - seniorpm
+      - seniormarketing
+      - technicalwriter
+    default_profile: doc_light
+
+  DEFAULT:
+    team:
+      - seniorpm
+      - businessanalyst
+      - solutionarchitect
+      - seniorfullstack
+      - seniorqa
+    default_profile: coder_heavy

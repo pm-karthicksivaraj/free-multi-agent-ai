@@ -1,0 +1,213 @@
+departments:
+  # IT-side
+  it_management:
+    name: "IT Management"
+    prompt_file: "prompts/department_it_management.md"
+    default_roles:
+      - cio
+      - it_director
+      - it_project_manager
+    typical_phases:
+      - intake_and_scoping
+      - prioritization_and_approval
+      - governance_and_reporting
+
+  infrastructure_operations:
+    name: "Infrastructure & Operations"
+    prompt_file: "prompts/department_infrastructure_operations.md"
+    default_roles:
+      - infrastructure_engineer
+      - systems_administrator
+      - storage_administrator
+    typical_phases:
+      - environment_provisioning
+      - os_and_platform_setup
+      - backup_and_dr_reliability
+
+  network_connectivity:
+    name: "Network & Connectivity"
+    prompt_file: "prompts/department_network_connectivity.md"
+    default_roles:
+      - network_engineer
+      - network_administrator
+      - noc_engineer
+    typical_phases:
+      - network_design
+      - connectivity_setup
+      - monitoring_and_troubleshooting
+
+  security:
+    name: "Security"
+    prompt_file: "prompts/department_security.md"
+    default_roles:
+      - security_architect
+      - security_engineer
+      - security_analyst
+    typical_phases:
+      - risk_and_threat_modeling
+      - security_design_review
+      - controls_implementation
+      - incident_response_and_followup
+
+  applications_engineering:
+    name: "Applications & Software Engineering"
+    prompt_file: "prompts/department_applications_engineering.md"
+    pipeline: [product, planner, coder, validate, doc]   # ← ADD
+    default_model_profile: coder_heavy                   # ← ADD (references models.yaml)
+    default_roles:
+      - solution_architect
+      - backend_engineer
+      - frontend_engineer
+      - mobile_engineer
+    typical_phases:
+      - solution_design
+      - implementation_and_unit_testing
+      - integration_and_refinement
+
+  data_databases:
+    name: "Data & Databases"
+    prompt_file: "prompts/department_data_databases.md"
+    default_roles:
+      - data_architect
+      - data_engineer
+      - dba
+    typical_phases:
+      - data_modeling
+      - pipeline_and_storage_design
+      - performance_and_ha_setup
+
+  helpdesk_support_it:
+    name: "Helpdesk / Support (Internal IT)"
+    prompt_file: "prompts/department_helpdesk_support.md"
+    default_roles:
+      - service_desk_analyst
+      - helpdesk_technician
+    typical_phases:
+      - internal_support_setup
+      - l1_l2_support_operations
+
+  devops_platform:
+    name: "DevOps & Platform Engineering"
+    prompt_file: "prompts/department_devops_platform_engineering.md"
+    pipeline: [product, planner, coder, validate]        # ← ADD
+    default_model_profile: coder_heavy                   # ← ADD
+    default_roles:
+      - devops_engineer
+      - platform_engineer
+      - sre
+    typical_phases:
+      - cicd_design_and_implementation
+      - infrastructure_as_code
+      - observability_and_release_management
+
+  documentation_training:
+    name: "Documentation & Training"
+    prompt_file: "prompts/department_documentation_training.md"
+    default_roles:
+      - technical_writer
+      - training_specialist
+    typical_phases:
+      - documentation_plan
+      - docs_and_kb_creation
+      - training_and_enablement
+
+  # Business-side SaaS
+
+  sales:
+    name: "Sales"
+    prompt_file: "prompts/department_sales.md"
+    default_roles:
+      - sdr
+      - account_executive
+      - account_manager
+    typical_phases:
+      - lead_qualification
+      - opportunity_management
+      - closing_and_handover
+
+  marketing:
+    name: "Marketing"
+    prompt_file: "prompts/department_marketing.md"
+    pipeline: [product, department, doc]                 # ← ADD
+    default_model_profile: doc_light                     # ← ADD
+    default_roles:
+      - product_marketer
+      - demand_gen_manager
+      - marketing_ops
+    typical_phases:
+      - positioning_and_messaging
+      - campaign_planning_and_execution
+      - funnel_analysis_and_optimization
+
+  finance:
+    name: "Finance"
+    prompt_file: "prompts/department_finance.md"
+    pipeline: [product, department, doc]                 # ← ADD
+    default_model_profile: coder_heavy                   # ← ADD (qwen3:8b)
+    default_roles:
+      - cfo
+      - fpna_analyst
+      - revops_analyst
+    typical_phases:
+      - financial_modeling
+      - budgeting_and_forecasting
+      - kpi_reporting
+
+  accounting:
+    name: "Accounting"
+    prompt_file: "prompts/department_accounting.md"
+    default_roles:
+      - controller
+      - revenue_accountant
+      - gl_accountant
+    typical_phases:
+      - billing_and_revenue_recognition
+      - month_end_close
+
+  product_development:
+    name: "Product Development"
+    prompt_file: "prompts/department_product_development.md"
+    default_roles:
+      - product_manager
+      - product_owner
+      - ux_designer
+    typical_phases:
+      - discovery_and_research
+      - product_strategy_and_roadmap
+      - requirements_and_backlog
+
+  customer_support:
+    name: "Customer Support"
+    prompt_file: "prompts/department_customer_support.md"
+    default_roles:
+      - support_agent
+      - support_manager
+    typical_phases:
+      - support_process_design
+      - customer_ticket_handling
+      - feedback_to_product_and_docs
+
+  customer_success:
+    name: "Customer Success"
+    prompt_file: "prompts/department_customer_success.md"
+    default_roles:
+      - csm
+      - implementation_specialist
+      - customer_education_specialist
+    typical_phases:
+      - onboarding_and_success_planning
+      - adoption_and_health_monitoring
+      - renewal_and_expansion
+
+  human_resources:
+    name: "Human Resources"
+    prompt_file: "prompts/department_human_resources.md"
+    default_roles:
+      - hrbp
+      - recruiter
+      - people_ops
+      - ld_specialist
+    typical_phases:
+      - hiring_and_org_design
+      - onboarding_programs
+      - performance_and_development

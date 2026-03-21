@@ -1,0 +1,58 @@
+domains:
+  saas_new_product:
+    planner_prompt: "prompts/planner_saas_new_product.md"
+    primary_departments:
+      - product_development
+      - applications_engineering
+      - devops_platform
+      - security
+      - data_databases
+      - documentation_training
+      - customer_success
+      - marketing
+      - sales
+    primary_roles:
+      - product_manager
+      - solution_architect
+      - backend_engineer
+      - devops_engineer
+      - data_engineer
+      - csm
+      - product_marketer
+      - account_executive
+
+  internal_it_platform:
+    planner_prompt: "prompts/planner_internal_it_platform.md"
+    primary_departments:
+      - it_management
+      - infrastructure_operations
+      - network_connectivity
+      - devops_platform
+      - security
+      - documentation_training
+      - helpdesk_support_it
+    primary_roles:
+      - it_project_manager
+      - infrastructure_engineer
+      - network_engineer
+      - platform_engineer
+      - security_architect
+      - technical_writer
+
+  saas_goto_market:
+    planner_prompt: "prompts/planner_saas_goto_market.md"
+    primary_departments:
+      - marketing
+      - sales
+      - customer_success
+      - customer_support
+      - finance
+      - human_resources
+    primary_roles:
+      - product_marketer
+      - demand_gen_manager
+      - sdr
+      - account_executive
+      - csm
+      - fpna_analyst
+      - hrbp

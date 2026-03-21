@@ -1,0 +1,59 @@
+# ── Python ────────────────────────────────────
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+*.egg
+.eggs/
+
+# ── Virtual environments ──────────────────────
+venv/
+env/
+.venv/
+ENV/
+
+# ── Environment / secrets ─────────────────────
+.env
+*.env.local
+*.env.production
+
+# ── Runtime data (generated at runtime) ───────
+output/
+vault/
+data/
+session.jsonl
+files/
+
+# ── Databases ─────────────────────────────────
+*.sqlite
+*.sqlite3
+*.db
+
+# ── Testing ───────────────────────────────────
+.pytest_cache/
+.coverage
+htmlcov/
+
+# ── IDEs ──────────────────────────────────────
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# ── macOS ─────────────────────────────────────
+.DS_Store
+**/.DS_Store
+
+# ── Logs ──────────────────────────────────────
+*.log
+*.jsonl
+
+# ── Zip / backups ─────────────────────────────
+*.zip
+Backup/
+Backup-*/
+
+# ── Cleanup artifacts ─────────────────────────
+cleanup_report.log
