@@ -1,16 +1,18 @@
 # ============================================================
-# dept_pipelines.py — v1
+# dept_pipelines.py — v2
 #
 # Single source of truth for:
-#   DEPT_PIPELINE_MAP   → which LangGraph nodes run per dept
-#   DEPT_MODEL_MAP      → which LLM model loads per dept
-#   DEPT_DISPLAY_MAP    → human-readable labels + icons
-#   DEPT_COMPLEXITY_MAP → token budget hints per dept
-#   DEPT_ALIASES        → alternate names → canonical key
+#   SESSION_PIPELINE_MAP → nodes run once per session (planning)
+#   TASK_PIPELINE_MAP    → nodes run per task (what banners show)
+#   DEPT_PIPELINE_MAP    → alias = TASK_PIPELINE_MAP (legacy)
+#   DEPT_MODEL_MAP       → which LLM model loads per dept
+#   DEPT_DISPLAY_MAP     → human-readable labels + icons
+#   DEPT_COMPLEXITY_MAP  → token budget hints per dept
+#   DEPT_ALIASES         → alternate names → canonical key
 #
 # Imported by:
-#   dept_supervisor.py  → pick pipeline per task
-#   dept_session.py     → load model + pipeline at session start
+#   dept_supervisor.py  → pick per-task pipeline
+#   dept_session.py     → load model + session pipeline at start
 #   llm_queue.py        → model name for switch_for_agent()
 #   main.py             → dept menu labels
 #   product_node.py     → framework-aware PRD sections
@@ -21,55 +23,79 @@
 #   - Pipeline lists reference LangGraph node names exactly
 #   - Model names match keys in core/config.py MODELPROFILES
 #   - Adding a new dept = add one entry to each map below
-#     (nothing else needs changing)
 # ============================================================
 from __future__ import annotations
 
 from typing import Dict, List, NamedTuple, Optional
 
+# ══════════════════════════════════════════════════════════════
+# SESSION PIPELINE MAP
+# Nodes that run ONCE per session before task decomposition.
+# Used by DeptSession._run_session_pipeline().
+# ══════════════════════════════════════════════════════════════
+
+SESSION_PIPELINE_MAP: Dict[str, List[str]] = {
+    # Engineering: session-level planning only
+    "flutter":    ["product", "architect", "planner"],
+    "python":     ["product", "architect", "planner"],
+    "javascript": ["product", "architect", "planner"],
+    "devops":     ["product", "planner"],
+    "security":   ["product", "planner"],
+    "data":       ["product", "planner"],
+    "ml":         ["product", "planner"],
+
+    # Business / Content: product + department doc planning
+    "marketing":  ["product", "department"],
+    "sales":      ["product", "department"],
+    "finance":    ["product", "department"],
+    "hr":         ["product", "department"],
+    "support":    ["product", "department"],
+    "accounting": ["product", "department"],
+    "itmanagement": ["product", "department"],
+    "network":    ["product", "department"],
+    "infraops":   ["product", "department"],
+    "content":    ["product", "department"],
+    "doc":        ["product", "department"],
+
+    # Generic fallback
+    "generic":    ["product", "department"],
+}
 
 # ══════════════════════════════════════════════════════════════
-# PIPELINE MAP
-# Which LangGraph nodes fire for each dept.
-# Order matters — nodes execute left to right.
+# TASK PIPELINE MAP
+# Nodes that run per task. This is what should appear as the
+# "Pipeline :" line in the task list and execution logs.
 # ══════════════════════════════════════════════════════════════
 
-DEPT_PIPELINE_MAP: Dict[str, List[str]] = {
-
+TASK_PIPELINE_MAP: Dict[str, List[str]] = {
     # ── Engineering: code output ──────────────────────────────
     "flutter": [
-        "product", "architect", "design", "planner",
         "coder", "post_coder_hook", "self_eval",
         "validate", "analyze", "doc",
     ],
     "python": [
-        "product", "planner",
         "coder", "post_coder_hook", "self_eval",
         "validate", "doc",
     ],
     "javascript": [
-        "product", "planner",
         "coder", "post_coder_hook", "self_eval",
         "validate", "doc",
     ],
     "devops": [
-        "product", "planner",
         "coder", "validate", "security",
     ],
     "security": [
-        "product", "planner",
         "coder", "validate", "security",
     ],
     "data": [
-        "product", "planner",
         "coder", "analyze", "doc",
     ],
     "ml": [
-        "product", "planner",
         "coder", "analyze", "self_eval", "doc",
     ],
 
     # ── Business: text / document output ─────────────────────
+    # For now these still use product/department/doc per task
     "marketing": [
         "product", "department", "doc",
     ],
@@ -112,21 +138,17 @@ DEPT_PIPELINE_MAP: Dict[str, List[str]] = {
     ],
 }
 
+# Backwards-compatible alias for existing imports
+DEPT_PIPELINE_MAP: Dict[str, List[str]] = TASK_PIPELINE_MAP
 
 # ══════════════════════════════════════════════════════════════
 # MODEL MAP
 # One model per dept. Loaded at session start, ejected after
 # each node via eject_after_agent().
-#
-# Rules:
-#   Code tasks  → qwen2.5-coder:7b  (code-optimised)
-#   Reasoning   → qwen3:8b          (planning, finance, data)
-#   Language    → mistral:7b        (writing, HR, marketing)
 # ══════════════════════════════════════════════════════════════
 
 DEPT_MODEL_MAP: Dict[str, str] = {
     # ── Engineering (code-heavy) ─────────────────────────────
-    # Single coder model via Ollama
     "flutter":      "qwen2.5-coder:7b",
     "python":       "qwen2.5-coder:7b",
     "javascript":   "qwen2.5-coder:7b",
@@ -138,7 +160,6 @@ DEPT_MODEL_MAP: Dict[str, str] = {
     "ml":           "qwen3.5-9b-mlx",
 
     # ── Business (reasoning + some narrative) ────────────────
-    # Finance/analytics on Qwen 3.5 9B, narrative-heavy on Mistral/Phi
     "marketing":    "mistral:7b",
     "sales":        "mistral:7b",
     "finance":      "qwen3.5-9b-mlx",
@@ -150,15 +171,12 @@ DEPT_MODEL_MAP: Dict[str, str] = {
     "infraops":     "qwen3.5-9b-mlx",
 
     # ── Content / docs ───────────────────────────────────────
-    # You can swap these to "phi4-mini:latest" if that’s your primary doc model
     "content":      "mistral:7b",
     "doc":          "mistral:7b",
 
     # ── Fallback ─────────────────────────────────────────────
     "generic":      "qwen3.5-9b-mlx",
 }
-
-
 
 # ══════════════════════════════════════════════════════════════
 # DISPLAY MAP
@@ -167,17 +185,16 @@ DEPT_MODEL_MAP: Dict[str, str] = {
 # ══════════════════════════════════════════════════════════════
 
 class DeptDisplay(NamedTuple):
-    icon:     str
-    label:    str
-    group:    str   # ENGINEERING | BUSINESS | CONTENT | ADVANCED
-
+    icon:  str
+    label: str
+    group: str   # ENGINEERING | BUSINESS | CONTENT | ADVANCED
 
 DEPT_DISPLAY_MAP: Dict[str, DeptDisplay] = {
     # Engineering
     "flutter":      DeptDisplay("📱", "Flutter / Mobile",        "ENGINEERING"),
     "python":       DeptDisplay("🐍", "Python / Backend",        "ENGINEERING"),
     "javascript":   DeptDisplay("🌐", "JavaScript / Frontend",   "ENGINEERING"),
-    "devops":       DeptDisplay("⚙️ ", "DevOps / Infrastructure", "ENGINEERING"),
+    "devops":       DeptDisplay("⚙️ ", "DevOps / Infrastructure","ENGINEERING"),
     "security":     DeptDisplay("🔒", "Security / Audit",        "ENGINEERING"),
     "data":         DeptDisplay("📊", "Data / Analytics",        "ENGINEERING"),
     "ml":           DeptDisplay("🤖", "ML / AI Models",          "ENGINEERING"),
@@ -201,12 +218,10 @@ DEPT_DISPLAY_MAP: Dict[str, DeptDisplay] = {
     "generic":      DeptDisplay("⚡", "Generic / Auto-detect",   "ADVANCED"),
 }
 
-
 # ══════════════════════════════════════════════════════════════
 # COMPLEXITY MAP
 # Token budget hints per dept.
 # Used by dept_supervisor.py to set estimated_tokens fallback
-# when LLM doesn't provide one.
 # ══════════════════════════════════════════════════════════════
 
 DEPT_COMPLEXITY_MAP: Dict[str, int] = {
@@ -230,7 +245,6 @@ DEPT_COMPLEXITY_MAP: Dict[str, int] = {
     "doc":          1800,
     "generic":      2000,
 }
-
 
 # ══════════════════════════════════════════════════════════════
 # ALIASES
@@ -357,7 +371,6 @@ DEPT_ALIASES: Dict[str, str] = {
     "training":         "doc",
 }
 
-
 # ══════════════════════════════════════════════════════════════
 # ZERO CONDITION MAP
 # Per-dept "done when" criteria for analyze_node + product_node.
@@ -386,57 +399,50 @@ DEPT_ZERO_CONDITION: Dict[str, str] = {
     "generic":      "All checks pass with zero critical errors",
 }
 
-
 # ══════════════════════════════════════════════════════════════
 # HELPER FUNCTIONS
 # ══════════════════════════════════════════════════════════════
 
-def get_pipeline(dept: str) -> List[str]:
-    """Return pipeline for dept. Falls back to generic."""
+def get_session_pipeline(dept: str) -> List[str]:
+    """Return session pipeline (planning) for dept."""
     key = resolve_dept(dept)
-    return DEPT_PIPELINE_MAP.get(key, DEPT_PIPELINE_MAP["generic"])
+    return SESSION_PIPELINE_MAP.get(key, SESSION_PIPELINE_MAP["generic"])
 
+def get_pipeline(dept: str) -> List[str]:
+    """Return per-task pipeline for dept (legacy name)."""
+    key = resolve_dept(dept)
+    return TASK_PIPELINE_MAP.get(key, TASK_PIPELINE_MAP["generic"])
 
 def get_model(dept: str) -> str:
     """Return model name for dept. Falls back to qwen3:8b."""
     key = resolve_dept(dept)
     return DEPT_MODEL_MAP.get(key, "qwen3:8b")
 
-
 def get_zero_condition(dept: str) -> str:
     """Return done-criteria string for dept."""
     key = resolve_dept(dept)
     return DEPT_ZERO_CONDITION.get(key, "All checks pass with zero critical errors")
-
 
 def get_complexity(dept: str) -> int:
     """Return default token budget for dept."""
     key = resolve_dept(dept)
     return DEPT_COMPLEXITY_MAP.get(key, 2000)
 
-
 def get_display(dept: str) -> Optional[DeptDisplay]:
     """Return DeptDisplay (icon, label, group) for dept."""
     key = resolve_dept(dept)
     return DEPT_DISPLAY_MAP.get(key)
-
 
 def resolve_dept(dept: str) -> str:
     """
     Resolve dept string to canonical key.
     Checks aliases first, then direct key lookup.
     Returns 'generic' if no match found.
-
-    Examples:
-      resolve_dept("mobile")   → "flutter"
-      resolve_dept("invoice")  → "accounting"
-      resolve_dept("fy25")     → "finance"
-      resolve_dept("finance")  → "finance"
     """
     if not dept:
         return "generic"
     key = dept.lower().strip()
-    if key in DEPT_PIPELINE_MAP:
+    if key in TASK_PIPELINE_MAP:
         return key
     if key in DEPT_ALIASES:
         return DEPT_ALIASES[key]
@@ -445,7 +451,6 @@ def resolve_dept(dept: str) -> str:
         if key in alias or alias in key:
             return canonical
     return "generic"
-
 
 def list_depts(group: Optional[str] = None) -> List[str]:
     """
@@ -457,8 +462,7 @@ def list_depts(group: Optional[str] = None) -> List[str]:
             k for k, d in DEPT_DISPLAY_MAP.items()
             if d.group.upper() == group.upper()
         ]
-    return list(DEPT_PIPELINE_MAP.keys())
-
+    return list(TASK_PIPELINE_MAP.keys())
 
 def is_code_dept(dept: str) -> bool:
     """True if dept produces code output (not document/text)."""
@@ -467,7 +471,6 @@ def is_code_dept(dept: str) -> bool:
         "flutter", "python", "javascript",
         "devops", "security", "data", "ml",
     }
-
 
 def is_content_dept(dept: str) -> bool:
     """True if dept produces document/text output."""

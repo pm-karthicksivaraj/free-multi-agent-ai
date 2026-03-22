@@ -11,8 +11,9 @@ import sys
 import time
 import threading
 from typing import Any, Dict, List, Optional
+from meta_orchestrator.langgraph_runner import run_pipeline_nodes
+from dept_pipelines import get_session_pipeline
 
-from dept_pipelines import DEPT_PIPELINE_MAP
 
 # ── Path setup ────────────────────────────────────────────────
 _HERE         = os.path.dirname(os.path.abspath(__file__))
@@ -260,13 +261,11 @@ class DeptSession:
 
     def _get_session_pipeline(self) -> List[str]:
         """
-        Return the full session-level pipeline for this dept from DEPT_PIPELINE_MAP.
-        Example (flutter):
-          ["product","architect","design","planner",
-           "coder","post_coder_hook","self_eval",
-           "validate","analyze","doc"]
+        Return the session-level planning pipeline for this dept.
+        Example (flutter): ["product", "architect", "planner"]
         """
-        return DEPT_PIPELINE_MAP.get(self.dept, DEPT_PIPELINE_MAP.get("generic", []))
+        return get_session_pipeline(self.dept)
+
 
     def __init__(self, dept: str) -> None:
         self.dept = dept.lower().strip()
@@ -355,6 +354,9 @@ class DeptSession:
             dept=self.dept,
         )
         self._board.stm = self._stm
+
+             # ── Session-level pipeline (product/architect/design/planner) ──
+        self._run_session_pipeline(request)
 
         # ── Decompose request → TaskDAG ───────────────────────
         _print("\n[bold cyan]🔍 Analyzing request...[/bold cyan]")
@@ -707,3 +709,40 @@ class DeptSession:
             "warnings":     [msg],
             "elapsed":      round(time.time() - start_time, 1),
         }
+    
+    def _run_session_pipeline(self, request: str) -> None:
+            """
+            Run session-level planning nodes once before task decomposition.
+            For Flutter this is:
+                product → architect → planner
+            """
+            full = self._get_session_pipeline()
+
+            pre_task_nodes: List[str] = []
+            for node in full:
+                if node in ("coder", "department", "validate", "analyze", "doc"):
+                    break
+                pre_task_nodes.append(node)
+
+            if not pre_task_nodes:
+                _log(f"_run_session_pipeline skipped | dept={self.dept}")
+                return
+
+            _print(
+                f"\n[bold cyan]📐 Session planning: "
+                f"{' → '.join(pre_task_nodes)}[/bold cyan]"
+            )
+
+            try:
+                run_pipeline_nodes(
+                    nodes=pre_task_nodes,
+                    request=request,
+                    dept=self.dept,
+                    model=self._cfg["model"],
+                    blackboard=self._board,
+                )
+                _log(f"_run_session_pipeline complete | nodes={pre_task_nodes}")
+            except Exception as e:
+                _log(f"_run_session_pipeline failed (non-fatal): {e}")
+                _print(f"[yellow]⚠ Session planning skipped: {e}[/yellow]")
+
