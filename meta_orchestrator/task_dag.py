@@ -75,6 +75,11 @@ class TaskNode:
     error:            Optional[str]  = None
     score:            Optional[float] = None   # ClawWork quality score
 
+    # ── ADD THESE TWO LINES ──────────────────────────────────
+    retry_count:      int            = 0   # incremented on each retry
+    max_retries:      int            = 3   # permanent fail after this
+    # ────────────────────────────────────────────────────────
+
     # Context carry-forward (output from dependency tasks injected here)
     context_from_deps: Dict[str, str] = field(default_factory=dict)
 
@@ -111,6 +116,13 @@ class TaskNode:
         self.status      = TaskStatus.SKIPPED
         self.error       = reason
         self.finished_at = time.time()
+
+    def mark_retrying(self) -> None:
+        """Reset to READY for re-queue after a recoverable failure."""
+        self.status      = TaskStatus.READY
+        self.error       = None
+        self.started_at  = None
+        self.finished_at = None
 
     def summary(self) -> str:
         icon = {

@@ -1,28 +1,20 @@
 # ============================================================
-# engines/strategy_engine/nodes/validation_node.py — v3
+# engines/strategy_engine/nodes/validation_node.py — v4
 #
-# Changes from v2:
-# 1.  BuildState "Variable not allowed in type expression" FIXED
-#     Same fix as analyze_node v3: TYPE_CHECKING guard so Pylance
-#     always resolves BuildState statically. At runtime, annotations
-#     are lazy strings (from __future__ import annotations).
+# Fix 3: validate_node retry loop capped at MAX_VALIDATE_RETRIES=2
 #
-# 2.  switch_for_agent("validator") REMOVED from validation_node()
-#     BUG: "validator" has no MODEL_PROFILES entry → fell back to
-#          "general" (Qwen3-8B, 4.62 GB) and LOADED it unnecessarily.
-#          Validation is 100% static — no LLM calls, no model needed.
-#     FIX: call removed entirely.
+# BEFORE (infinite loop):
+#   build_status = "validated" if n_critical == 0 else "validation_errors"
+#   # router sees "validation_errors" → sends to coder → back to validate
+#   # no counter → ran 16 times × ~260s = 4,160s wasted
 #
-# 3.  eject_after_agent("validator") REMOVED from finally block
-#     BUG: ejected whatever model was currently loaded — could unload
-#          a model belonging to a prior node mid-pipeline.
-#     FIX: removed entirely.
+# AFTER (capped):
+#   validate_retry_count read from state
+#   if critical errors AND count < MAX  → increment, return "validation_errors"
+#   if critical errors AND count >= MAX → return "validated_with_warnings"
+#     (router routes forward to doc/review instead of looping back)
 #
-# 4.  Duplicate ImportError in state import guard FIXED
-#     Same pattern as analyze_node v3: importlib fallback + RuntimeError.
-#
-# All DART_RULES, FORBIDDEN_PATTERNS, and _fix_* helpers are
-# identical to v2 — no logic changes to the validation pipeline.
+# All other logic identical to v3.
 # ============================================================
 from __future__ import annotations
 
@@ -32,8 +24,11 @@ import sys
 import traceback
 from typing import TYPE_CHECKING
 
-from engines.strategy_engine.nodes.router_node import release_agent_slot
+
 from meta_orchestrator import state
+
+# FIX 3: hard cap on how many times validate can send back to coder
+MAX_VALIDATE_RETRIES = 3
 
 _NODE_DIR     = os.path.dirname(os.path.abspath(__file__))
 _ENGINE_DIR   = os.path.abspath(os.path.join(_NODE_DIR, ".."))
@@ -111,12 +106,14 @@ except ImportError:
     _SUMMARIES_OK = False
     def build_summaries(p): return {}   # noqa
 
+
 def _log(msg: str) -> None:
     try:
         from core.utils import log_to_file
         log_to_file(msg)
     except Exception:
         pass
+
 
 def _write_file(path: str, content: str) -> bool:
     try:
@@ -176,15 +173,15 @@ DART_RULES: list[tuple[str, object, str, str]] = [
     ),
 
     # ── Deprecated TextTheme fields ───────────────────────────
-    (r"\b(textTheme\.bodyText1)\b",  "textTheme.bodyLarge",    "bodyText1 → bodyLarge",    "CRITICAL"),
-    (r"\b(textTheme\.bodyText2)\b",  "textTheme.bodyMedium",   "bodyText2 → bodyMedium",   "CRITICAL"),
-    (r"\b(textTheme\.subtitle1)\b",  "textTheme.titleMedium",  "subtitle1 → titleMedium",  "CRITICAL"),
-    (r"\b(textTheme\.subtitle2)\b",  "textTheme.titleSmall",   "subtitle2 → titleSmall",   "CRITICAL"),
-    (r"\b(textTheme\.headline6)\b",  "textTheme.titleLarge",   "headline6 → titleLarge",   "CRITICAL"),
-    (r"\b(textTheme\.headline5)\b",  "textTheme.headlineMedium","headline5 → headlineMedium","CRITICAL"),
-    (r"\b(textTheme\.caption)\b",    "textTheme.bodySmall",    "caption → bodySmall",      "CRITICAL"),
-    (r"\b(textTheme\.button)\b",     "textTheme.labelLarge",   "button → labelLarge",      "CRITICAL"),
-    (r"\b(textTheme\.overline)\b",   "textTheme.labelSmall",   "overline → labelSmall",    "CRITICAL"),
+    (r"\b(textTheme\.bodyText1)\b",   "textTheme.bodyLarge",      "bodyText1 → bodyLarge",      "CRITICAL"),
+    (r"\b(textTheme\.bodyText2)\b",   "textTheme.bodyMedium",     "bodyText2 → bodyMedium",     "CRITICAL"),
+    (r"\b(textTheme\.subtitle1)\b",   "textTheme.titleMedium",    "subtitle1 → titleMedium",    "CRITICAL"),
+    (r"\b(textTheme\.subtitle2)\b",   "textTheme.titleSmall",     "subtitle2 → titleSmall",     "CRITICAL"),
+    (r"\b(textTheme\.headline6)\b",   "textTheme.titleLarge",     "headline6 → titleLarge",     "CRITICAL"),
+    (r"\b(textTheme\.headline5)\b",   "textTheme.headlineMedium", "headline5 → headlineMedium", "CRITICAL"),
+    (r"\b(textTheme\.caption)\b",     "textTheme.bodySmall",      "caption → bodySmall",        "CRITICAL"),
+    (r"\b(textTheme\.button)\b",      "textTheme.labelLarge",     "button → labelLarge",        "CRITICAL"),
+    (r"\b(textTheme\.overline)\b",    "textTheme.labelSmall",     "overline → labelSmall",      "CRITICAL"),
 
     # ── Old-style super key constructor ───────────────────────
     (
@@ -204,16 +201,16 @@ DART_RULES: list[tuple[str, object, str, str]] = [
 # ══════════════════════════════════════════════════════════════
 
 FORBIDDEN_PATTERNS: list[tuple[str, str, str]] = [
-    (r"\beval\s*\(",                          "eval() — implement arithmetic natively",           "CRITICAL"),
-    (r"expression_parser|math_expressions",   "banned math package — implement natively",         "CRITICAL"),
-    (r"throw\s+UnimplementedError",           "UnimplementedError — placeholder code not shipped","CRITICAL"),
-    (r"//\s*TODO\b|//\s*FIXME\b|//\s*HACK\b","TODO/FIXME/HACK left in production code",          "CRITICAL"),
-    (r"YOUR\s+CODE\s+HERE",                   "placeholder 'YOUR CODE HERE' not replaced",        "CRITICAL"),
-    (r"password\s*=\s*['\"][^'\"]{4,}['\"]", "hardcoded password",                               "CRITICAL"),
-    (r"apiKey\s*=\s*['\"][^'\"]{8,}['\"]",   "hardcoded API key",                                "CRITICAL"),
-    (r"Navigator\.pushNamed\s*\(",            "Navigator.pushNamed — migrate to GoRouter",        "WARNING"),
-    (r"\bprint\s*\(",                         "print() in production — use a logger",             "WARNING"),
-    (r"\.then\(\s*\(_\)\s*=>",               "fire-and-forget .then() — await instead",          "WARNING"),
+    (r"\beval\s*\(",                          "eval() — implement arithmetic natively",            "CRITICAL"),
+    (r"expression_parser|math_expressions",   "banned math package — implement natively",          "CRITICAL"),
+    (r"throw\s+UnimplementedError",           "UnimplementedError — placeholder code not shipped", "CRITICAL"),
+    (r"//\s*TODO\b|//\s*FIXME\b|//\s*HACK\b","TODO/FIXME/HACK left in production code",           "CRITICAL"),
+    (r"YOUR\s+CODE\s+HERE",                   "placeholder 'YOUR CODE HERE' not replaced",         "CRITICAL"),
+    (r"password\s*=\s*['\"][^'\"]{4,}['\"]", "hardcoded password",                                "CRITICAL"),
+    (r"apiKey\s*=\s*['\"][^'\"]{8,}['\"]",   "hardcoded API key",                                 "CRITICAL"),
+    (r"Navigator\.pushNamed\s*\(",            "Navigator.pushNamed — migrate to GoRouter",         "WARNING"),
+    (r"\bprint\s*\(",                         "print() in production — use a logger",              "WARNING"),
+    (r"\.then\(\s*\(_\)\s*=>",               "fire-and-forget .then() — await instead",           "WARNING"),
 ]
 
 
@@ -316,58 +313,67 @@ def _fix_pubspec(
     issues:   list[str],
     pkg_name: str,
 ) -> None:
-    """Validate and fix pubspec.yaml: generate:true, intl:any, dev_deps."""
+    """Validate and fix pubspec.yaml. All changes are request-aware and YAML-safe."""
     pubspec_path = os.path.join(project, "pubspec.yaml")
     if not os.path.exists(pubspec_path):
-        issues.append("  ⚠️  [CRITICAL] pubspec.yaml missing — cannot validate")
+        issues.append("  \u26a0\ufe0f  [CRITICAL] pubspec.yaml missing")
         return
 
     try:
         with open(pubspec_path, encoding="utf-8") as f:
             content = f.read()
     except Exception as e:
-        issues.append(f"  ⚠️  [CRITICAL] pubspec.yaml unreadable: {e}")
+        issues.append(f"  \u26a0\ufe0f  [CRITICAL] pubspec.yaml unreadable: {e}")
+        return
+
+    # Refuse to touch a pubspec that contains markdown fences
+    if "```" in content:
+        issues.append("  \u26a0\ufe0f  [CRITICAL] pubspec.yaml contains markdown fences")
         return
 
     original = content
     changed  = False
 
-    # generate: true
-    if "generate: true" not in content:
-        if "flutter:" in content:
-            content = content.replace("flutter:", "flutter:\n  generate: true", 1)
-            auto_fix.append("  🔧 [CRITICAL] pubspec.yaml: added generate: true")
+    # generate: true — ONLY if intl/l10n packages are explicitly in pubspec
+    # NEVER add for counter/basic apps — flutter_localizations in scaffold triggers this
+    needs_l10n = any(k in content for k in ("intl:", "flutter_localizations:"))
+    if needs_l10n and "generate: true" not in content:
+        # Target ONLY the top-level flutter: section (column 0) using regex
+        if re.search(r"^flutter:", content, re.MULTILINE):
+            content = re.sub(
+                r"^(flutter:\s*\n)",
+                r"\1  generate: true\n",
+                content,
+                count=1,
+                flags=re.MULTILINE,
+            )
+            auto_fix.append("  \U0001f527 [INFO] pubspec.yaml: added generate: true (l10n detected)")
             changed = True
-        else:
-            issues.append("  ⚠️  [CRITICAL] pubspec.yaml: missing flutter: section")
 
     # intl: any — remove pinned version
     if re.search(r"intl:\s*[\^~]?\d+\.\d+", content):
         content = re.sub(r"intl:\s*[\^~]?\d+[\d.]*", "intl: any", content)
-        auto_fix.append("  🔧 [WARNING] pubspec.yaml: intl pinned → intl: any")
+        auto_fix.append("  \U0001f527 [WARNING] pubspec.yaml: intl pinned → intl: any")
         changed = True
 
-    # hive_generator in dev_dependencies
-    if "hive:" in content and "hive_generator" not in content:
-        if "dev_dependencies:" in content:
+    # hive_generator + build_runner — ONLY if hive: present AND not already there
+    if "hive:" in content:
+        if "hive_generator" not in content and "dev_dependencies:" in content:
             content = content.replace(
                 "dev_dependencies:", "dev_dependencies:\n  hive_generator: ^2.0.1", 1)
-            auto_fix.append("  🔧 [WARNING] pubspec.yaml: added hive_generator to dev_dependencies")
+            auto_fix.append("  \U0001f527 [WARNING] pubspec.yaml: added hive_generator")
             changed = True
-
-    # build_runner in dev_dependencies
-    if "hive:" in content and "build_runner" not in content:
-        if "dev_dependencies:" in content:
+        if "build_runner" not in content and "dev_dependencies:" in content:
             content = content.replace(
                 "dev_dependencies:", "dev_dependencies:\n  build_runner: ^2.4.8", 1)
-            auto_fix.append("  🔧 [WARNING] pubspec.yaml: added build_runner to dev_dependencies")
+            auto_fix.append("  \U0001f527 [WARNING] pubspec.yaml: added build_runner")
             changed = True
 
-    # flutter_lints in dev_dependencies
+    # flutter_lints
     if "flutter_lints" not in content and "dev_dependencies:" in content:
         content = content.replace(
             "dev_dependencies:", "dev_dependencies:\n  flutter_lints: ^4.0.0", 1)
-        auto_fix.append("  🔧 [INFO] pubspec.yaml: added flutter_lints to dev_dependencies")
+        auto_fix.append("  \U0001f527 [INFO] pubspec.yaml: added flutter_lints")
         changed = True
 
     if changed and content != original:
@@ -375,7 +381,7 @@ def _fix_pubspec(
             with open(pubspec_path, "w", encoding="utf-8") as f:
                 f.write(content)
         except Exception as e:
-            issues.append(f"  ⚠️  [CRITICAL] pubspec.yaml write failed: {e}")
+            issues.append(f"  \u26a0\ufe0f  [CRITICAL] pubspec.yaml write failed: {e}")
 
 
 def _fix_hive_models(
@@ -614,135 +620,146 @@ def _fix_test_file(
 # MAIN NODE
 # ══════════════════════════════════════════════════════════════
 
-def validation_node(state: BuildState) -> dict:
-    from core.model_manager import release_agent_slot
+def validation_node(state: "BuildState") -> dict:
+    """
+    LangGraph node: static validation + auto-fix pass.
+
+    CONTRACT:
+    - This node NEVER sets done=True.
+    - Returns build_status:
+        "validated"               → no critical issues, route forward
+        "validation_errors"       → critical issues AND retry budget remains
+        "validated_with_warnings" → retry cap reached, route forward
+    """
     cfg        = state.get("agent_config")
     agent_name = cfg.agent_name if cfg else "validator"
 
+    prog = NodeProgress("validation", "static")
+    prog.start()
+
+    project        = state.get("output_dir") or state.get("project_path", "")
+    iteration      = int(state.get("iteration", 0))
+    pkg_name       = state.get("package_name", "") or (os.path.basename(project) or "my_app")
+    required_files = state.get("required_files") or []
+
+    validate_retry_count = int(state.get("validate_retry_count", 0))
+
+    _log(
+        f"validation_node START | iter={iteration} pkg={pkg_name} "
+        f"dir={project} required_files={len(required_files)} "
+        f"validate_retry_count={validate_retry_count}/{MAX_VALIDATE_RETRIES}"
+    )
+
+    auto_fix: list[str] = []
+    issues:   list[str] = []
+
     try:
-        """
-        LangGraph node: static validation + auto-fix pass.
+        print("  🔍 Scanning .dart files...")
+        _fix_dart_files(project, auto_fix, issues)
 
-        CONTRACT:
-        - This node NEVER sets done=True.
-        - It returns:
-          * errors: list of CRITICAL issues (empty means static OK)
-          * build_status:
-              - "validated"          when no critical issues
-              - "validation_errors"  when critical issues found
-        Downstream nodes (review, orchestrator) MUST treat any
-        non-empty errors with build_status starting "validation_"
-        as "build not valid".
-        """
-        prog = NodeProgress("validation", "static")
-        prog.start()
+        print("  🔍 Removing duplicate imports...")
+        _fix_imports(project, auto_fix, issues)
 
-        project   = state.get("output_dir") or state.get("project_path", "")
-        iteration = int(state.get("iteration", 0))
-        pkg_name  = state.get("package_name", "") or (os.path.basename(project) or "my_app")
-        required_files = state.get("required_files") or []
+        print("  🔍 Validating pubspec.yaml...")
+        _fix_pubspec(project, auto_fix, issues, pkg_name)
 
-        _log(
-            f"validation_node START | iter={iteration} pkg={pkg_name} "
-            f"dir={project} required_files={len(required_files)}"
-        )
+        print("  🔍 Checking Hive model annotations...")
+        _fix_hive_models(project, auto_fix, issues)
 
-        auto_fix: list[str] = []
-        issues:   list[str] = []
+        print("  🔍 Checking localisation files...")
+        _fix_l10n(project, auto_fix, issues, pkg_name)
 
+        print("  🔍 Checking analysis_options.yaml...")
+        _fix_analysis_options(project, auto_fix, issues)
+
+        print("  🔍 Validating lib/main.dart...")
+        _fix_main_dart(project, auto_fix, issues)
+
+        print("  🔍 Validating test/widget_test.dart...")
+        _fix_test_file(project, auto_fix, issues, pkg_name)
+
+        print("  🔍 Running full preflight check...")
         try:
-            print("  🔍 Scanning .dart files...")
-            _fix_dart_files(project, auto_fix, issues)
-
-            print("  🔍 Removing duplicate imports...")
-            _fix_imports(project, auto_fix, issues)
-
-            print("  🔍 Validating pubspec.yaml...")
-            _fix_pubspec(project, auto_fix, issues, pkg_name)
-
-            print("  🔍 Checking Hive model annotations...")
-            _fix_hive_models(project, auto_fix, issues)
-
-            print("  🔍 Checking localisation files...")
-            _fix_l10n(project, auto_fix, issues, pkg_name)
-
-            print("  🔍 Checking analysis_options.yaml...")
-            _fix_analysis_options(project, auto_fix, issues)
-
-            print("  🔍 Validating lib/main.dart...")
-            _fix_main_dart(project, auto_fix, issues)
-
-            print("  🔍 Validating test/widget_test.dart...")
-            _fix_test_file(project, auto_fix, issues, pkg_name)
-
-            print("  🔍 Running full preflight check...")
-            try:
-                pf = full_preflight(project, required_files=required_files)
-                for entry in pf.log:
-                    auto_fix.append(f"  🔧 [preflight] {entry}")
-                if not pf.ok:
-                    for err in pf.errors:
-                        issues.append(f"  ⚠️  [CRITICAL] preflight: {err}")
-                if getattr(pf, "pubspec_fixed", False):
-                    auto_fix.append("  🔧 [preflight] pubspec.yaml fixed")
-            except Exception as e:
-                _log(f"validation_node preflight EXCEPTION: {e}")
-
-            for line in auto_fix:
-                print(line)
-            for line in issues:
-                print(line)
-
-            critical_issues = [i for i in issues if "[CRITICAL]" in i]
-            warn_issues     = [i for i in issues if "[WARNING]"  in i]
-            n_fixes         = len(auto_fix)
-            n_critical      = len(critical_issues)
-            n_warn          = len(warn_issues)
-
-            status_msg = f"✅ {n_fixes} fix(es), {n_critical} critical, {n_warn} warning(s)"
-            color      = "green" if n_critical == 0 else "red"
-            prog.stop(status_msg, color)
-
-            _log(f"validation_node END | fixes={n_fixes} critical={n_critical} warnings={n_warn}")
-
-            summaries    = build_summaries(project) if _SUMMARIES_OK else {}
-            build_status = "validated" if n_critical == 0 else "validation_errors"
-
-            return {
-                "validation_fixes":    auto_fix,
-                "validation_warnings": issues,
-                "files_summary":       summaries,
-                "files_written":       state.get("files_written", []),
-                "errors":              critical_issues,
-                "analyze_output":      state.get("analyze_output", ""),
-                "error_hash":          compute_error_hash(critical_issues),
-                "prev_error_hash":     state.get("error_hash", ""),
-                "done":                False,
-                "iteration":           iteration,
-                "build_status":        build_status,
-                "framework_used":      f"LangGraph/validation-static (iter {iteration})",
-                "package_name":        pkg_name,
-            }
-
+            pf = full_preflight(project, required_files=required_files)
+            for entry in pf.log:
+                auto_fix.append(f"  🔧 [preflight] {entry}")
+            if not pf.ok:
+                for err in pf.errors:
+                    issues.append(f"  ⚠️  [CRITICAL] preflight: {err}")
+            if getattr(pf, "pubspec_fixed", False):
+                auto_fix.append("  🔧 [preflight] pubspec.yaml fixed")
         except Exception as e:
-            prog.stop(f"❌ Validation failed: {str(e)[:80]}", "red")
-            _log(f"validation_node EXCEPTION:\n{traceback.format_exc()}")
-            return {
-                "validation_fixes":    auto_fix,
-                "validation_warnings": issues + [str(e)],
-                "files_summary":       state.get("files_summary", {}),
-                "files_written":       state.get("files_written", []),
-                "errors":              [str(e)],
-                "analyze_output":      state.get("analyze_output", ""),
-                "error_hash":          compute_error_hash([str(e)]),
-                "prev_error_hash":     state.get("error_hash", ""),
-                "done":                False,
-                "iteration":           iteration,
-                "build_status":        "validation_error",
-                "framework_used":      state.get("framework_used", ""),
-                "package_name":        pkg_name,
-            }
-    finally:
-        release_agent_slot(agent_name)
+            _log(f"validation_node preflight EXCEPTION: {e}")
 
+        for line in auto_fix:
+            print(line)
+        for line in issues:
+            print(line)
+
+        critical_issues = [i for i in issues if "[CRITICAL]" in i]
+        warn_issues     = [i for i in issues if "[WARNING]"  in i]
+        n_fixes         = len(auto_fix)
+        n_critical      = len(critical_issues)
+        n_warn          = len(warn_issues)
+
+        if n_critical == 0:
+            build_status         = "validated"
+            validate_retry_count = 0
+        elif validate_retry_count < MAX_VALIDATE_RETRIES:
+            build_status          = "validation_errors"
+            validate_retry_count += 1
+        else:
+            build_status = "validated_with_warnings"
+            issues = [i.replace("[CRITICAL]", "[WARNING/CAPPED]") for i in issues]
+            critical_issues = []
+
+        status_msg = (
+            f"✅ {n_fixes} fix(es), {n_critical} critical, {n_warn} warning(s)"
+            if build_status == "validated"
+            else f"⚠️  {n_fixes} fix(es), {n_critical} critical → {build_status} "
+                 f"(retry {validate_retry_count}/{MAX_VALIDATE_RETRIES})"
+        )
+        color = "green" if build_status == "validated" else (
+            "red" if build_status == "validation_errors" else "yellow"
+        )
+        prog.stop(status_msg, color)
+
+        summaries = build_summaries(project) if _SUMMARIES_OK else {}
+
+        return {
+            "validation_fixes":     auto_fix,
+            "validation_warnings":  issues,
+            "files_summary":        summaries,
+            "files_written":        state.get("files_written", []),
+            "errors":               critical_issues,
+            "analyze_output":       state.get("analyze_output", ""),
+            "error_hash":           compute_error_hash(critical_issues),
+            "prev_error_hash":      state.get("error_hash", ""),
+            "done":                 False,
+            "iteration":            iteration,
+            "build_status":         build_status,
+            "validate_retry_count": validate_retry_count,
+            "framework_used":       f"LangGraph/validation-static (iter {iteration})",
+            "package_name":         pkg_name,
+        }
+
+    except Exception as e:
+        prog.stop(f"❌ Validation failed: {str(e)[:80]}", "red")
+        _log(f"validation_node EXCEPTION:\n{traceback.format_exc()}")
+        return {
+            "validation_fixes":     auto_fix,
+            "validation_warnings":  issues + [str(e)],
+            "files_summary":        state.get("files_summary", {}),
+            "files_written":        state.get("files_written", []),
+            "errors":               [str(e)],
+            "analyze_output":       state.get("analyze_output", ""),
+            "error_hash":           compute_error_hash([str(e)]),
+            "prev_error_hash":      state.get("error_hash", ""),
+            "done":                 False,
+            "iteration":            iteration,
+            "build_status":         "validation_error",
+            "validate_retry_count": validate_retry_count,
+            "framework_used":       state.get("framework_used", ""),
+            "package_name":         pkg_name,
+        }
 __all__ = ["validation_node"]

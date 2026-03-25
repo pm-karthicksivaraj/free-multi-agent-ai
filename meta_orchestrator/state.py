@@ -1,12 +1,16 @@
 # ============================================================
-# meta_orchestrator/state.py — v1.4
+# meta_orchestrator/state.py — v1.5
 #
 # v1.4 (Phase 1 ready):
 #   - ADDED: tasks: list[dict] — serialized Task objects
 #   - ADDED: current_task_id: Optional[str]
 #   - ADDED: project: Optional[dict] — serialized Project
 #   - ADDED: trace_id: Optional[str] — run/trace correlation
-#   - Kept all v1.3 behavior intact
+#
+# v1.5 (Project mode split):
+#   - ADDED: project_mode: "new" | "existing" (optional)
+#   - ADDED: project_context: dict (existing-project scan)
+#   - ADDED: scaffold_manifest: dict (new-project scaffold)
 # ============================================================
 from __future__ import annotations
 
@@ -17,6 +21,7 @@ try:
     from typing import NotRequired          # Python 3.11+
 except ImportError:
     from typing_extensions import NotRequired   # Python 3.9 / 3.10
+
 
 QualityMode = Literal["standard", "high"]
 ModeType    = Literal["new", "fix", "feature", "debug"]
@@ -30,6 +35,11 @@ class BuildState(TypedDict):
     project_type:   str
     framework:      str
     language:       str
+
+    # NEW: project lifecycle mode (session-level)
+    # "new"     → scaffold_node will lay down skeleton
+    # "existing"→ project_reader_node will scan existing code
+    project_mode:   NotRequired[Literal["new", "existing"]]
 
     # ── Project profile / runtime commands ───────────────────
     validate_cmd:   str
@@ -147,6 +157,12 @@ class BuildState(TypedDict):
     # Trace id for observability (maps to run logs / traces)
     trace_id:        NotRequired[str]
 
+    # NEW v1.5: project-mode specific metadata
+    # Filled by project_reader_node for existing projects.
+    project_context:   NotRequired[Dict[str, Any]]
+    # Filled by scaffold_node for new projects.
+    scaffold_manifest: NotRequired[Dict[str, Any]]
+
 
 # ============================================================
 # HELPERS
@@ -177,6 +193,12 @@ def make_initial_state(
     domain:         str = "",
     package_name:   str = "",
 ) -> BuildState:
+    """
+    Build the initial BuildState used by the LangGraph engine.
+    Note: project_mode / project_context / scaffold_manifest are
+    left unset here and will be filled later by DeptSession and
+    the scaffold/reader nodes.
+    """
     quality_mode: QualityMode = (
         "high" if mode in ("new", "feature") else "standard"
     )
@@ -254,10 +276,14 @@ def make_initial_state(
         package_name   = package_name or "",
     )
 
-    # v1.4: tasks/project/trace_id start empty and are filled later by intake/planner/scheduler
+    # v1.4: tasks/project/trace_id start empty and are filled later
     state["tasks"]           = []
     state["current_task_id"] = ""
-    # state["project"]         = {}
-    # state["trace_id"]        = ""
+    # state["project"]       = {}
+    # state["trace_id"]      = ""
+
+    # v1.5: project_mode / project_context / scaffold_manifest
+    # are intentionally left unset here and will be attached
+    # by DeptSession + scaffold/reader nodes.
 
     return state

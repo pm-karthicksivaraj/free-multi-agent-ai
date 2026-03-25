@@ -64,7 +64,7 @@ except ImportError:
 
 # ── Ollama fallback caller ─────────────────────────────────────
 try:
-    from ollama_client import ollama_generate
+    from llm.ollama_client import ollama_generate
     _OLLAMA_OK = True
 except ImportError:
     _OLLAMA_OK = False

@@ -454,15 +454,29 @@ def route_after_planner(state: BuildState) -> str:
 
 
 def route_after_validate(state: BuildState) -> str:
-    errors   = state.get("errors") or []
-    warnings = state.get("validation_warnings") or []
-    if not errors and not warnings:
+    build_status = state.get("build_status", "")
+    errors       = state.get("errors") or []
+    warnings     = state.get("validation_warnings") or []
+
+    # FIX 3: retry cap hit — route FORWARD regardless of errors[] content
+    # (validation_node demoted them to [WARNING/CAPPED] but list may still be non-empty)
+    if build_status == "validated_with_warnings":
+        if _has_node(state, "qa"):         return "qa"
+        if _has_node(state, "automation"): return "automation"
+        if _has_node(state, "tester"):     return "tester"
+        return "analyze"
+
+    # Clean pass — no errors at all
+    if build_status == "validated" or (not errors and not warnings):
         if _is_high_quality(state):
             if _has_node(state, "qa"):         return "qa"
             if _has_node(state, "automation"): return "automation"
             if _has_node(state, "tester"):     return "tester"
         return "analyze"
+
+    # Real errors remain AND retry budget not yet exhausted → back to debugger
     return "debugger" if _has_node(state, "debugger") else "analyze"
+
 
 
 def route_after_qa(state: BuildState) -> str:

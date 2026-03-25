@@ -98,6 +98,28 @@ class DeptBlackboard:
         # Session-level warnings (non-fatal)
         self._warnings: List[str] = []
 
+    @property
+    def state(self) -> dict:
+        """
+        Compatibility shim for nodes that call blackboard.state.
+        Returns a snapshot of the current blackboard as a plain dict
+        so scaffold_node and other nodes can read it like a BuildState.
+        """
+        with self.lock:
+            return {
+                "session_id":   self.meta.session_id,
+                "dept":         self.meta.dept,
+                "model":        self.meta.model,
+                "pipeline":     self.meta.pipeline,
+                "errors":       [],
+                "warnings":     list(self.warnings),
+                "build_status": "running",
+                "context":      dict(self.context),
+                "artifacts":    list(self.artifacts),
+                "scores":       dict(self.scores),
+            }
+
+
     # ── DAG access ────────────────────────────────────────────
 
     def load_tasks(self, tasks: List[TaskNode]) -> None:

@@ -331,6 +331,33 @@ def _get_task_required_files(state: Dict[str, Any]) -> Optional[List[str]]:
                 return rf
     return None
 
+_ALLOWED_NEW_FILE_PATTERNS = re.compile(
+    r"^("
+    r"lib/features/|"          # feature-first: lib/features/todo/...
+    r"lib/screens/|"           # screen-based structure
+    r"lib/pages/|"             # page-based structure
+    r"lib/widgets/|"           # shared widgets
+    r"lib/presentation/|"      # clean-arch presentation layer
+    r"lib/ui/|"                # generic UI layer
+    r"lib/viewmodels/|"        # MVVM
+    r"lib/controllers/|"       # MVC / GetX style
+    r"lib/providers/|"         # Provider / Riverpod layer
+    r"lib/bloc/|"              # BLoC layer
+    r"test/"                   # tests
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _is_allowed_new_file(rel_path: str) -> bool:
+    """
+    In EXISTING project mode, only allow new files clearly belonging to
+    feature/UI/test layers. Core/infra/config files must already exist.
+    """
+    rel = rel_path.replace("\\", "/")
+    return bool(_ALLOWED_NEW_FILE_PATTERNS.search(rel))
+
+
 # ------------------------------------------------------------------
 # Display helpers
 # ------------------------------------------------------------------
@@ -534,6 +561,10 @@ def build_coder_prompt(request: str, persona: Persona, state: Dict[str, Any]) ->
     package_name   = state.get("package_name", "")
     checklist      = state.get("checklist") or []
 
+    # NEW: project-mode specific context from planner/session nodes
+    scaffold_manifest = state.get("scaffold_manifest")
+    project_context   = state.get("project_context")
+
     # FIX D7: if the current task has a specific required_files list, use it;
     # otherwise fall back to the full list from the planner
     task_files     = _get_task_required_files(state)
@@ -560,11 +591,54 @@ def build_coder_prompt(request: str, persona: Persona, state: Dict[str, Any]) ->
         if checklist else "- (derive feature checklist from the request)"
     )
 
-    files_block = (
-        "\n".join(f"- {path}" for path in required_files[:40])
-        if required_files
-        else "- (design the minimal correct file structure for this request — no over-engineering)"
-    )
+        # Existing vs new wording
+    if required_files:
+        if mode == "existing":
+            files_block = "\n".join(
+                f"- {path}  (update or extend this file; preserve unrelated code)"
+                for path in required_files[:40]
+            )
+        else:
+            files_block = "\n".join(f"- {path}" for path in required_files[:40])
+    else:
+        if mode == "existing":
+            files_block = "- (analyze existing project files and only touch files that are clearly related to this feature)"
+        else:
+            files_block = "- (design the minimal correct file structure for this request — no over-engineering)"
+
+
+    # NEW: project-mode extra context
+    project_mode_lines: List[str] = [f"- Mode         : {mode}"]
+    if mode == "existing" and project_context:
+        project_mode_lines.append(
+            f"- Existing project context: {str(project_context)[:4000]}"
+        )
+    elif mode == "new" and scaffold_manifest:
+        project_mode_lines.append(
+            f"- Scaffold manifest: {str(scaffold_manifest)[:4000]}"
+        )
+        project_mode_lines: List[str] = [f"- Mode         : {mode}"]
+
+    if mode == "existing":
+        project_mode_lines.append("- Project type : EXISTING CODEBASE — DO NOT scaffold from scratch.")
+        if project_context:
+            project_mode_lines.append(
+                f"- Existing project context: {str(project_context)[:1000]}"
+            )
+        if existing_files:
+            project_mode_lines.append(
+                "- Rule: Prefer MODIFYING these existing files instead of creating new ones, "
+                "unless a new file is clearly required for the requested feature."
+            )
+    else:
+        project_mode_lines.append("- Project type : NEW PROJECT — scaffold full structure as needed.")
+        if scaffold_manifest:
+            project_mode_lines.append(
+                f"- Scaffold manifest: {str(scaffold_manifest)[:1000]}"
+            )
+
+    project_mode_block = "\n".join(project_mode_lines)
+
 
     # FIX C7: inject plan + API contract from planner output
     plan_block     = (state.get("plan")         or "").strip()
@@ -621,7 +695,7 @@ PROJECT CONTEXT:
 - Language     : {language or "(auto-detect from request)"}
 - Project Type : {project_type or "(auto-detect from request)"}
 - Package Name : {package_name or "(extract from request or derive from project name)"}
-- Mode         : {mode}
+{project_mode_block}
 {locale_instruction}
 {architecture_section}
 FEATURE CHECKLIST — EVERY ITEM MUST BE IMPLEMENTED:
@@ -642,6 +716,9 @@ UNIVERSAL RULES:
 6. Every file must be immediately runnable without manual editing.
 7. For Hive models: the part directive must match the filename exactly.
    e.g. todo_model.dart → part 'todo_model.g.dart';  (NOT 'todo.g.dart')
+8. If Mode is EXISTING CODEBASE: prefer MODIFYING existing files over creating new ones.
+   Only create a new file when it is clearly required for the requested feature or architecture.
+
 
 OUTPUT FORMAT — USE THIS EXACT FORMAT:
 
@@ -711,12 +788,12 @@ PUBSPEC.YAML RULES:
 - Package name must match {pkg} exactly.
 - Include flutter: generate: true if localisation is needed.
 - Use latest stable versions — do NOT pin to specific version numbers.
-- Include hive_generator and build_runner in dev_dependencies.
+- Include hive_generator and build_runner in dev_dependencies ONLY if the app uses local persistence/storage (e.g. @HiveType models). NEVER add for simple/counter/basic apps.
 - intl: any (never pinned).
 
 LOCALISATION RULES:
-- Detect all locales from the request and generate one ARB file per locale.
-- All ARB files must have identical keys.
+- ONLY add localisation if the request explicitly mentions multi-language, i18n, or specific locales.
+- Default is English only (app_en.arb). NEVER generate app_vi.arb, app_it.arb, app_no.arb unless explicitly requested.
 - Access strings ONLY via AppLocalizations.of(context)!.key.
 
 STATE MANAGEMENT:
@@ -819,6 +896,13 @@ def _is_safe_relative_path(path: str) -> bool:
         return False
     return True
 
+def _strip_fences(content: str) -> str:
+    import re as _re
+    content = _re.sub(r'^```[a-zA-Z0-9_-]*\s*\n?', '', content, flags=_re.MULTILINE)
+    content = _re.sub(r'\n?```\s*$', '', content, flags=_re.MULTILINE)
+    content = _re.sub(r'^```\s*$', '', content, flags=_re.MULTILINE)
+    return content.strip()
+
 def write_generated_files(project_path: str, content: str) -> List[str]:
     written: List[str] = []
     file_blocks = extract_file_blocks(content)
@@ -843,7 +927,7 @@ def write_generated_files(project_path: str, content: str) -> List[str]:
         abs_path = os.path.join(project_path, rel_path)
         os.makedirs(os.path.dirname(abs_path), exist_ok=True)
         with open(abs_path, "w", encoding="utf-8") as f:
-            f.write(file_content)
+            f.write(_strip_fences(file_content))
         written.append(abs_path)
 
     return written
@@ -868,7 +952,7 @@ def call_ollama_direct(
     payload: Dict[str, Any] = {
         "model":      model,
         "prompt":     prompt,
-        "stream":     False,
+        "stream":     True,
         "keep_alive": keep_alive,
         "options":    {"temperature": temperature, "num_predict": max_tokens},
     }
@@ -883,26 +967,57 @@ def call_ollama_direct(
 
     start_time = time.time()
     print(f"  ⏳ Starting Ollama generation ({model}) — timeout {timeout}s ...")
-
+    
+    chunks:     List[str] = []
+    eval_count        = 0
+    prompt_eval_count = 0
+    total_duration    = 0.0
+    last_tick         = time.time()
+    TICK_INTERVAL     = 15  # print progress every 15s
+    
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            response_data = json.loads(resp.read().decode("utf-8", errors="replace"))
-    except urllib.error.HTTPError as e:
-        raise RuntimeError(f"Ollama HTTP {e.code}: {e.read().decode()[:500]}")
+            for raw_line in resp:
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+
+                token = obj.get("response", "")
+                if token:
+                    chunks.append(token)
+
+                if obj.get("done"):
+                    eval_count        = obj.get("eval_count", 0)
+                    prompt_eval_count = obj.get("prompt_eval_count", 0)
+                    total_duration    = obj.get("total_duration", 0) / 1e9
+                    break
+
+                # progress tick
+                now = time.time()
+                if now - last_tick >= TICK_INTERVAL:
+                    elapsed = now - start_time
+                    tokens_so_far = len(chunks)
+                    tps = tokens_so_far / elapsed if elapsed > 0 else 0
+                    print(
+                        f"  🔄 Ollama generating... {elapsed:.0f}s elapsed | "
+                        f"{tokens_so_far} tokens | {tps:.1f} t/s"
+                    )
+                    last_tick = now
+
     except (urllib.error.URLError, socket.timeout) as e:
         elapsed = time.time() - start_time
         raise RuntimeError(
             f"Ollama timed out or connection failed after {elapsed:.1f}s "
             f"(timeout was {timeout}s): {e}"
         )
-    except json.JSONDecodeError as e:
-        raise RuntimeError(f"Ollama returned invalid JSON: {e}")
 
-    elapsed           = time.time() - start_time
-    total_duration    = response_data.get("total_duration", 0) / 1e9
-    eval_count        = response_data.get("eval_count", 0)
-    prompt_eval_count = response_data.get("prompt_eval_count", 0)
-    tps               = eval_count / total_duration if (eval_count > 0 and total_duration > 0) else 0.0
+    content  = "".join(chunks)
+    elapsed  = time.time() - start_time
+    tps      = eval_count / total_duration if (eval_count > 0 and total_duration > 0) else 0.0
 
     print(
         f"  ✅ Ollama finished in {elapsed:.1f}s | {tps:.1f} t/s | "
@@ -910,7 +1025,7 @@ def call_ollama_direct(
     )
 
     return {
-        "content":           response_data.get("response", ""),
+        "content":           content,
         "model":             model,
         "duration":          elapsed,
         "total_duration":    total_duration,
@@ -918,7 +1033,7 @@ def call_ollama_direct(
         "completion_tokens": eval_count,
         "tokens_per_second": tps,
         "backend":           "Ollama",
-        "raw":               response_data,
+        "raw":               {},
     }
 
 
@@ -1014,6 +1129,10 @@ def coder_node(state: Dict[str, Any]) -> Dict[str, Any]:
 
     try:
         request          = state.get("request", "")
+         # NEW: align coder mode with planner/session project_mode
+        project_mode = state.get("project_mode", "new")
+        # keep old 'mode' key for backward compatibility
+        state["mode"] = project_mode
         detection_result = detect_required_roles(request)
 
         task_persona_id = _get_task_driven_persona_id(state)
@@ -1091,7 +1210,7 @@ def coder_node(state: Dict[str, Any]) -> Dict[str, Any]:
 
         try:
             from memory.chroma_store import build_memory_context
-            memory_ctx = build_memory_context(state.get("request", ""), n=3, max_tokens=600)
+            memory_ctx = build_memory_context(state.get("request", ""), n=2, max_tokens=300)
             if memory_ctx:
                 system = system + f"\n\n{memory_ctx}"
                 print("[coder_node] ✅ Semantic memory context injected")
@@ -1102,7 +1221,7 @@ def coder_node(state: Dict[str, Any]) -> Dict[str, Any]:
         project_path = state.get("output_dir") or state.get("project_path", "")
 
         timeout    = int(state.get("llm_timeout",    os.getenv("CODER_LLM_TIMEOUT", "600")))
-        max_tokens = int(state.get("llm_max_tokens", os.getenv("CODER_MAX_TOKENS",  "8192")))
+        max_tokens = int(state.get("llm_max_tokens", os.getenv("CODER_MAX_TOKENS",  "4096")))
         keep_alive = state.get("ollama_keep_alive",  os.getenv("OLLAMA_KEEP_ALIVE", "30m"))
 
         try:
@@ -1133,7 +1252,31 @@ def coder_node(state: Dict[str, Any]) -> Dict[str, Any]:
             files_written: List[str] = []
             if project_path and content:
                 os.makedirs(project_path, exist_ok=True)
-                files_written = write_generated_files(project_path, content)
+
+                mode = state.get("mode", state.get("project_mode", "new"))
+                existing_files = set(state.get("existing_files", []))
+
+                candidate_files = write_generated_files(project_path, content)
+
+                if mode == "existing" and existing_files:
+                    rel_candidates = [
+                        os.path.relpath(p, project_path).replace("\\", "/")
+                        for p in candidate_files
+                    ]
+                    new_non_feature_files = [
+                        p for p in rel_candidates
+                        if p not in existing_files and not _is_allowed_new_file(p)
+                    ]
+                    if new_non_feature_files:
+                        console.print(
+                            "[yellow]⚠ Existing project mode: new NON-FEATURE files "
+                            f"created: {new_non_feature_files[:8]}[/yellow]"
+                        )
+
+                files_written = candidate_files
+
+
+
 
             show_agent_end(
                 agent_name=agent_name,

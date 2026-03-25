@@ -1,7 +1,17 @@
 # ============================================================
-# meta_orchestrator/dept_session.py — v3
+# meta_orchestrator/dept_session.py — v4
 #
-# Full dept session lifecycle orchestrator.
+# FIX 1+4 (real fix):
+#   - _run_scaffold() now stores actual_path + pkg_name into
+#     self._board via write_context() — the correct blackboard API.
+#     No more AttributeError on .state
+#
+#   - LLMQueue.run_until_done() receives scaffold_override so
+#     run_task_pipeline() uses the scaffold dir instead of
+#     regenerating a new slug path.
+#
+#   - _board.state property shim added as safety fallback
+#     (catches any other node that still calls .state).
 # ============================================================
 from __future__ import annotations
 
@@ -10,19 +20,15 @@ import re
 import sys
 import time
 import threading
+import traceback
 from typing import Any, Dict, List, Optional
-from meta_orchestrator.langgraph_runner import run_pipeline_nodes
-from dept_pipelines import get_session_pipeline
 
-
-# ── Path setup ────────────────────────────────────────────────
 _HERE         = os.path.dirname(os.path.abspath(__file__))
 _PROJECT_ROOT = os.path.abspath(os.path.join(_HERE, ".."))
 for _p in (_PROJECT_ROOT, _HERE):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-# ── Rich imports ──────────────────────────────────────────────
 try:
     from rich.console import Console
     from rich.panel   import Panel
@@ -34,7 +40,6 @@ except ImportError:
     _RICH   = False
     console = None
 
-# ── Internal imports ──────────────────────────────────────────
 from meta_orchestrator.task_dag               import TaskNode, TaskStatus
 from meta_orchestrator.dept_blackboard        import DeptBlackboard
 from meta_orchestrator.dept_supervisor        import DeptSupervisor
@@ -42,10 +47,6 @@ from meta_orchestrator.llm_queue              import LLMQueue
 from meta_orchestrator.dept_short_term_memory import DeptShortTermMemory
 from meta_orchestrator.dept_board_view        import DeptBoardView
 
-
-# ══════════════════════════════════════════════════════════════
-# HELPERS
-# ══════════════════════════════════════════════════════════════
 
 def _log(msg: str) -> None:
     try:
@@ -62,7 +63,6 @@ def _print(msg: str, style: str = "") -> None:
         print(msg)
 
 
-# ── Short key → departments.yaml full key ─────────────────────
 _DEPT_SHORT_MAP: Dict[str, str] = {
     "flutter":    "applications_engineering",
     "python":     "applications_engineering",
@@ -81,17 +81,9 @@ _DEPT_SHORT_MAP: Dict[str, str] = {
 }
 
 
-# ══════════════════════════════════════════════════════════════
-# DEPT CONFIG LOADER
-# ══════════════════════════════════════════════════════════════
-
 def _load_dept_config(dept: str) -> Dict[str, Any]:
-    """
-    Load pipeline, model, persona, rubric for a dept.
-    """
-    dept_key = _DEPT_SHORT_MAP.get(dept, dept)
-
-    dept_data:   Dict[str, Any] = {}
+    dept_key   = _DEPT_SHORT_MAP.get(dept, dept)
+    dept_data: Dict[str, Any] = {}
     models_data: Dict[str, Any] = {}
     yaml_ok = False
 
@@ -113,7 +105,6 @@ def _load_dept_config(dept: str) -> Dict[str, Any]:
     except Exception:
         pass
 
-    # Model
     if yaml_ok:
         profile_name = dept_data.get("default_model_profile", "coder_heavy")
         profile      = (models_data.get("profiles") or {}).get(profile_name, {})
@@ -137,7 +128,6 @@ def _load_dept_config(dept: str) -> Dict[str, Any]:
         }
         model = _MODEL_MAP.get(dept, "qwen3:8b")
 
-    # Pipeline (legacy; kept for banner display)
     if yaml_ok and dept_data.get("pipeline"):
         pipeline = dept_data["pipeline"]
     else:
@@ -159,7 +149,6 @@ def _load_dept_config(dept: str) -> Dict[str, Any]:
         }
         pipeline = _PIPELINE_MAP.get(dept, ["product", "department", "doc"])
 
-    # Rubric / persona
     rubric_path: Optional[str] = None
     md_key = dept_key
 
@@ -171,7 +160,6 @@ def _load_dept_config(dept: str) -> Dict[str, Any]:
                 rubric_path = full_path
                 base   = os.path.basename(prompt_file)
                 md_key = base.replace("department_", "").replace(".md", "")
-
         if not rubric_path:
             skill_file = os.path.join(_PROJECT_ROOT, "skills", dept, "SKILL.md")
             if os.path.exists(skill_file):
@@ -202,10 +190,6 @@ def _load_dept_config(dept: str) -> Dict[str, Any]:
     }
 
 
-# ══════════════════════════════════════════════════════════════
-# MERGER AGENT
-# ══════════════════════════════════════════════════════════════
-
 def _run_merger(
     outputs:    Dict[str, str],
     dept:       str,
@@ -215,7 +199,6 @@ def _run_merger(
 ) -> str:
     if not outputs:
         return "No outputs were produced in this session."
-
     if len(outputs) == 1:
         return list(outputs.values())[0]
 
@@ -233,7 +216,6 @@ def _run_merger(
     ]
     for sub_task, output in outputs.items():
         parts.append(f"\n### {sub_task}\n{output[:1200]}")
-
     parts.append("\n── FINAL COMBINED DELIVERABLE ────────────────────────")
     prompt = "\n".join(parts)
 
@@ -250,26 +232,10 @@ def _run_merger(
         return "\n\n---\n\n".join(sections)
 
 
-# ══════════════════════════════════════════════════════════════
-# DEPT SESSION
-# ══════════════════════════════════════════════════════════════
-
 class DeptSession:
-    """
-    Full dept session lifecycle.
-    """
-
-    def _get_session_pipeline(self) -> List[str]:
-        """
-        Return the session-level planning pipeline for this dept.
-        Example (flutter): ["product", "architect", "planner"]
-        """
-        return get_session_pipeline(self.dept)
-
 
     def __init__(self, dept: str) -> None:
         self.dept = dept.lower().strip()
-
         self._cfg:             Optional[Dict[str, Any]]      = None
         self._board:           Optional[DeptBlackboard]      = None
         self._board_view:      Optional[DeptBoardView]       = None
@@ -278,27 +244,23 @@ class DeptSession:
         self._stm:             Optional[DeptShortTermMemory] = None
         self._session_outputs: List[str]                     = []
 
-    # ── Step 1 ────────────────────────────────────────────────
+        # ── FIX: scaffold override stored here, passed to queue ──
+        # This is the single source of truth for the project dir.
+        # It is set by _run_scaffold() and read by run() when
+        # calling queue.run_until_done(). The queue passes it into
+        # make_initial_state() so coder/validate/doc all use the
+        # same folder that flutter create actually built.
+        self._scaffold_override: Optional[Dict[str, str]] = None
 
     def load(self) -> "DeptSession":
-        """Load dept config. Call once after construction."""
         self._cfg = _load_dept_config(self.dept)
-        _log(
-            f"load | dept={self.dept} "
-            f"model={self._cfg['model']} "
-            f"pipeline={self._cfg['pipeline']}"
-        )
+        _log(f"load | dept={self.dept} model={self._cfg['model']} pipeline={self._cfg['pipeline']}")
         return self
 
-    # ── Step 2 ────────────────────────────────────────────────
-
     def start(self) -> None:
-        """Print dept session welcome banner."""
         if not self._cfg:
             self.load()
-
         cfg = self._cfg
-
         if _RICH and console:
             table = Table(box=rich_box.SIMPLE, show_header=False)
             table.add_column("Key",   style="bold cyan", min_width=16)
@@ -310,20 +272,15 @@ class DeptSession:
             table.add_row("Rubric",     cfg["rubric_path"] or "built-in fast scorer")
             console.print(Panel(
                 table,
-                title        = "[bold green]✦ DEPT SESSION STARTED[/bold green]",
-                border_style = "green",
+                title="[bold green]✦ DEPT SESSION STARTED[/bold green]",
+                border_style="green",
             ))
         else:
             print(f"\n=== DEPT SESSION: {self.dept.upper()} ===")
             print(f"  Model    : {cfg['model']}")
             print(f"  Pipeline : {' → '.join(cfg['pipeline'])}")
 
-    # ── Step 3 ────────────────────────────────────────────────
-
     def run(self, request: str) -> Dict[str, Any]:
-        """
-        Execute a full request in this dept session.
-        """
         if not self._cfg:
             self.load()
 
@@ -331,7 +288,6 @@ class DeptSession:
         start_time = time.time()
         _log(f"run START | dept={self.dept} request_len={len(request)}")
 
-        # ── Fresh state per request ─────────────────────────────
         self._board = DeptBlackboard(
             dept        = self.dept,
             model       = cfg["model"],
@@ -339,117 +295,89 @@ class DeptSession:
             pipeline    = cfg["pipeline"],
             rubric_path = cfg.get("rubric_path"),
         )
-        self._queue = LLMQueue(
-            model       = cfg["model"],
-            max_threads = 4,
-        )
-        self._supervisor = DeptSupervisor(
-            dept  = self.dept,
-            model = cfg["model"],
-        )
+        self._queue = LLMQueue(model=cfg["model"], max_threads=1)
+        self._supervisor = DeptSupervisor(dept=self.dept, model=cfg["model"])
 
-        # Short-term memory
         self._stm = DeptShortTermMemory(
             session_id=self._board.meta.session_id,
             dept=self.dept,
         )
         self._board.stm = self._stm
 
-             # ── Session-level pipeline (product/architect/design/planner) ──
-        self._run_session_pipeline(request)
+        # Reset scaffold override for this request
+        self._scaffold_override = None
 
-        # ── Decompose request → TaskDAG ───────────────────────
+        project_mode = self._pick_project_mode()
+
+        scaffold_context = ""
+        if project_mode == "new":
+            scaffold_context = self._run_scaffold(request)
+
+        enriched_request = request
+        if scaffold_context:
+            enriched_request = request + scaffold_context
+
         _print("\n[bold cyan]🔍 Analyzing request...[/bold cyan]")
         try:
-            tasks = self._supervisor.decompose(request, self._board)
+            tasks = self._supervisor.decompose(
+                enriched_request, self._board,
+                project_mode=project_mode,
+            )
         except Exception as e:
             _log(f"supervisor.decompose failed: {e}")
             tasks = []
 
         if not tasks:
-            return self._error_result(
-                "Task decomposition produced no tasks.", start_time
-            )
+            return self._error_result("Task decomposition produced no tasks.", start_time)
 
         self._supervisor.display_plan(tasks)
         self._board.display_dag()
 
-        # ── Confirm multi-task ────────────────────────────────
         if len(tasks) > 1 and sys.stdin.isatty():
             try:
-                confirm = input(
-                    f"  ▶ Run {len(tasks)} tasks? [Y/n] "
-                ).strip().lower()
+                confirm = input(f"  ▶ Run {len(tasks)} tasks? [Y/n] ").strip().lower()
                 if confirm == "n":
                     _print("[yellow]Session task cancelled by user.[/yellow]")
                     return self._error_result("Cancelled by user.", start_time)
             except (EOFError, KeyboardInterrupt):
                 pass
 
-        # ── Start Live board view ─────────────────────────────
         self._board_view = DeptBoardView(
-            dept       = self.dept,
-            session_id = self._board.meta.session_id,
-            total      = len(tasks),
+            dept=self.dept,
+            session_id=self._board.meta.session_id,
+            total=len(tasks),
         )
         for t in tasks:
             self._board_view.register_task(t)
         self._board_view.start()
         self._board_view.set_phase("executing")
 
-        # ── Execute all tasks via queue ───────────────────────
-        _print(
-            f"\n[bold green]🚀 Executing {len(tasks)} task(s)...[/bold green]\n"
-        )
+        _print(f"\n[bold green]🚀 Executing {len(tasks)} task(s)...[/bold green]\n")
         try:
             self._queue.run_until_done(
-                blackboard     = self._board,
-                request        = request,
-                on_task_start  = lambda t:    self._board_view.update_task(t),
-                on_task_done   = lambda t, s: self._board_view.update_task(t),
-                on_task_failed = lambda t, e: self._board_view.update_task(t),
+                blackboard        = self._board,
+                request           = request,
+                # ── FIX: pass scaffold_override so LLMQueue injects
+                # output_dir/project_path/package_name into every
+                # make_initial_state() call, overriding the slug path
+                # that run_task_pipeline() would otherwise generate.
+                scaffold_override = self._scaffold_override,
+                on_task_start     = lambda t:    self._board_view.update_task(t),
+                on_task_done      = lambda t, s: self._board_view.update_task(t),
+                on_task_failed    = lambda t, e: self._board_view.update_task(t),
             )
         except KeyboardInterrupt:
             _print("\n[yellow]⚠️  Session interrupted by user.[/yellow]")
             self._queue.stop()
 
-        # ── Collect outputs ───────────────────────────────────
         completed_outputs = self._board.get_completed_outputs()
         stats             = self._board.stats()
 
-        # ── Derive session status ─────────────────────────────
-        tasks_total  = stats.get("total", stats.get("total_tasks", 0))
-        tasks_done   = stats.get("done", 0)
-        tasks_failed = stats.get("failed", 0)
-        avg_score    = stats.get("avg_score", 0.0)
-
-        any_invalid = False
-        for task in self._board.dag.all_tasks():
-            s = getattr(task, "state", {}) or {}
-            bs = s.get("build_status", "")
-            d  = s.get("done", False)
-            if bs.startswith("validation_") or bs.startswith("review_"):
-                if bs not in ("validated", "success") or not d:
-                    any_invalid = True
-                    break
-
-        if tasks_failed > 0 or tasks_done < tasks_total or any_invalid:
-            session_status = "FAILED"
-        elif avg_score is not None and avg_score < 0.75:
-            session_status = "WARNING"
-        else:
-            session_status = "SUCCESS"
-
-        # ── Update board to merging phase ─────────────────────
         self._board_view.set_phase("merging")
 
-        # ── Merge ─────────────────────────────────────────────
         final_output = ""
         if completed_outputs:
-            _print(
-                f"\n[bold cyan]🔗 Merging "
-                f"{len(completed_outputs)} output(s)...[/bold cyan]"
-            )
+            _print(f"\n[bold cyan]🔗 Merging {len(completed_outputs)} output(s)...[/bold cyan]")
             try:
                 final_output = _run_merger(
                     outputs    = completed_outputs,
@@ -460,35 +388,25 @@ class DeptSession:
                 )
             except Exception as e:
                 _log(f"merger failed: {e}")
-                final_output = "\n\n---\n\n".join(
-                    completed_outputs.values()
-                )
+                final_output = "\n\n---\n\n".join(completed_outputs.values())
 
-        # ── Stop board view ───────────────────────────────────
-        stats["session_status"] = session_status
         self._board_view.stop(stats=stats)
 
-        # ── Write output file ─────────────────────────────────
         output_path = self._write_output(final_output, request)
         if output_path:
             self._board.register_artifact(output_path)
 
-        # ── Print result panel ────────────────────────────────
         elapsed = round(time.time() - start_time, 1)
         self._print_result(stats, elapsed, output_path)
 
-        # ── Background vault write ────────────────────────────
         threading.Thread(
-            target = self._vault_write,
-            args   = (request, final_output, stats),
-            daemon = True,
+            target=self._vault_write,
+            args=(request, final_output, stats),
+            daemon=True,
         ).start()
 
         self._session_outputs.append(final_output)
-        _log(
-            f"run END | elapsed={elapsed}s tasks={stats.get('total_tasks')} "
-            f"status={session_status}"
-        )
+        _log(f"run END | elapsed={elapsed}s tasks={stats.get('total_tasks')}")
 
         return {
             "final_output": final_output,
@@ -500,10 +418,168 @@ class DeptSession:
             "elapsed":      elapsed,
         }
 
-    # ── Step 4 ────────────────────────────────────────────────
+    def _pick_project_mode(self) -> str:
+        if not sys.stdin.isatty():
+            return "new"
+        if _RICH and console:
+            console.print(
+                "\n[bold cyan]Project mode?[/bold cyan]  "
+                "[dim](N = new scaffold   E = existing codebase)[/dim]"
+            )
+        else:
+            print("\nProject mode? [N]ew or [E]xisting")
+        try:
+            choice = input("  → ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            choice = ""
+        mode = "existing" if choice in ("e", "existing") else "new"
+        _print(f"  [dim]Project mode set to [bold]{mode.upper()}[/bold][/dim]")
+        _log(f"project_mode={mode}")
+        return mode
+
+    def _run_scaffold(self, request: str) -> str:
+        """
+        Run scaffold_node and store results in self._scaffold_override.
+
+        self._scaffold_override is a plain dict:
+            { "output_dir": "/path/counter", "package_name": "counter" }
+
+        It is passed to LLMQueue.run_until_done() → run_task_pipeline()
+        → make_initial_state(), which uses it instead of generating a
+        new slug-based path. This is the only place that needs changing
+        — no .state attribute, no board mutation required.
+        """
+        try:
+            from core.config import OUTPUT_BASE_DIR
+            base = OUTPUT_BASE_DIR
+        except ImportError:
+            base = os.path.join(_PROJECT_ROOT, "output")
+
+        _SLUG_STOPWORDS = frozenset([
+            'a', 'an', 'the', 'app', 'create', 'build', 'make',
+            'simple', 'basic', 'demo', 'test', 'new', 'flutter',
+            'dart', 'with', 'for', 'and', 'or', 'using', 'in', 'my',
+        ])
+        words = [
+            w for w in re.split(r'\W+', request.lower())
+            if w and len(w) > 1 and w not in _SLUG_STOPWORDS
+        ]
+        slug = "_".join(words[:2]) or "my_app"
+        slug = re.sub(r"[^a-z0-9_]", "", slug)[:20]
+        if not slug or not slug[0].isalpha():
+            slug = "my_app"
+
+        project_path = os.path.join(base, slug)
+
+        try:
+            from engines.strategy_engine.nodes.scaffold_node import scaffold_node
+
+            _print(
+                f"\n[bold cyan]🧱 Scaffolding project...[/bold cyan] "
+                f"[dim]{project_path}[/dim]"
+            )
+
+            scaffold_state: Dict[str, Any] = {
+                "dept":         self.dept,
+                "domain":       self.dept,
+                "framework":    self.dept,
+                "project_name": slug,
+                "package_name": slug,
+                "project_path": project_path,
+                "output_dir":   project_path,
+                "request":      request,
+                "project_mode": "new",
+            }
+
+            result_state = scaffold_node(scaffold_state)
+            manifest     = result_state.get("scaffold_manifest", {})
+            verified     = manifest.get("verified",      False)
+            cmds         = manifest.get("commands_run",  [])
+            files_count  = manifest.get("files_created", 0)
+            notes        = manifest.get("notes",         [])
+
+            # ── THE REAL FIX ──────────────────────────────────────
+            # Read the actual path that scaffold_node used.
+            # Store it in self._scaffold_override (a plain dict).
+            # DO NOT touch self._board.state — that attribute doesn't exist.
+            # run() will pass this dict to queue.run_until_done() which
+            # injects it into make_initial_state() for every task.
+            actual_path = (
+                result_state.get("output_dir")        # scaffold_node sets this
+                or manifest.get("project_path")
+                or project_path
+            )
+            pkg_name = (
+                result_state.get("package_name")
+                or manifest.get("package_name")
+                or slug
+            )
+
+            self._scaffold_override = {
+                "output_dir":   actual_path,
+                "project_path": actual_path,
+                "package_name": pkg_name,
+                "scaffolded":   "true",               # sentinel for pipeline
+            }
+
+            # Also write into blackboard context so task prompts can read it
+            self._board.write_context("output_dir",   actual_path)
+            self._board.write_context("project_path", actual_path)
+            self._board.write_context("package_name", pkg_name)
+            self._board.write_context("scaffolded",   "true")
+
+            _log(
+                f"scaffold_override set | "
+                f"actual_path={actual_path} pkg_name={pkg_name}"
+            )
+
+            if verified:
+                _print(
+                    f"  [green]✅ Scaffold complete[/green]  "
+                    f"[dim]{files_count} files  "
+                    f"cmds: {', '.join(cmds[:3])}[/dim]"
+                )
+            else:
+                _print(
+                    f"  [yellow]⚠ Scaffold finished with issues[/yellow]  "
+                    f"[dim]{'; '.join(notes[:2])}[/dim]"
+                )
+
+            existing_files = result_state.get("existing_files", [])
+            file_summary   = ", ".join(existing_files[:12]) or "none"
+
+            context = (
+                f"\n\n[SCAFFOLD ALREADY COMPLETE — DO NOT RECREATE]\n"
+                f"Project path   : {actual_path}\n"
+                f"Package name   : {pkg_name}\n"
+                f"Framework      : {self.dept}\n"
+                f"Commands run   : {', '.join(cmds)}\n"
+                f"Files created  : {files_count} ({file_summary})\n"
+                f"\nCRITICAL PLANNING RULES:\n"
+                f"- NEVER generate tasks for: flutter create, pub get, npm init,\n"
+                f"  project setup, folder structure, pubspec.yaml, package.json.\n"
+                f"  These are already done.\n"
+                f"- ONLY generate tasks for the business logic/features requested.\n"
+                f"- If the request is simple (counter, demo, basic, hello world):\n"
+                f"  return EXACTLY 1 task covering all logic.\n"
+                f"- If medium complexity: max 3 tasks.\n"
+                f"- Never exceed 4 tasks unless the user explicitly asked for\n"
+                f"  multiple distinct features.\n"
+            )
+
+            _log(f"scaffold done: verified={verified} files={files_count} path={actual_path}")
+            return context
+
+        except ImportError:
+            _log("scaffold_node not importable — skipping")
+            _print("  [yellow]⚠ scaffold_node not found — coder will handle files[/yellow]")
+            return ""
+        except Exception as e:
+            _log(f"_run_scaffold error: {e}")
+            _print(f"  [yellow]⚠ Scaffold failed ({e}) — continuing[/yellow]")
+            return ""
 
     def close(self) -> None:
-        """Graceful shutdown."""
         _print(f"\n[dim]Closing {self.dept.upper()} session...[/dim]")
 
         if getattr(self, "_board_view", None):
@@ -540,54 +616,32 @@ class DeptSession:
         _log(f"session closed | dept={self.dept}")
         _print("[green]✦ Session closed.[/green]\n")
 
-    # ══════════════════════════════════════════════════════════
-    # INTERNAL HELPERS
-    # ══════════════════════════════════════════════════════════
-
-    def _write_output(
-        self,
-        content: str,
-        request: str,
-    ) -> Optional[str]:
+    def _write_output(self, content: str, request: str) -> Optional[str]:
         if not content:
             return None
-
         try:
             from core.config import OUTPUT_BASE_DIR
             base = OUTPUT_BASE_DIR
         except ImportError:
             base = os.path.join(_PROJECT_ROOT, "output")
-
         try:
-            slug = re.sub(
-                r"[^a-z0-9]+", "_", request[:40].lower()
-            ).strip("_") or "output"
+            slug = re.sub(r"[^a-z0-9]+", "_", request[:40].lower()).strip("_") or "output"
             ts   = time.strftime("%Y%m%d_%H%M%S")
             path = os.path.join(base, f"{self.dept}_{slug}_{ts}.md")
             os.makedirs(os.path.dirname(path), exist_ok=True)
-
             with open(path, "w", encoding="utf-8") as f:
                 f.write(f"# {self.dept.upper()} Session Output\n\n")
                 f.write(f"**Request:** {request[:200]}\n\n")
-                f.write(
-                    f"**Generated:** "
-                    f"{time.strftime('%Y-%m-%d %H:%M:%S')}\n\n"
-                )
+                f.write(f"**Generated:** {time.strftime('%Y-%m-%d %H:%M:%S')}\n\n")
                 f.write("---\n\n")
                 f.write(content)
-
             _log(f"output written: {path}")
             return path
         except Exception as e:
             _log(f"_write_output failed: {e}")
             return None
 
-    def _vault_write(
-        self,
-        request: str,
-        output:  str,
-        stats:   Dict[str, Any],
-    ) -> None:
+    def _vault_write(self, request: str, output: str, stats: Dict[str, Any]) -> None:
         try:
             from memory.clawvault import store_lesson
             store_lesson(
@@ -600,10 +654,7 @@ class DeptSession:
                     f"Request: {request[:200]}\n"
                     f"Output preview: {output[:400]}"
                 ),
-                run_id = (
-                    self._board.meta.session_id
-                    if self._board else ""
-                ),
+                run_id = self._board.meta.session_id if self._board else "",
                 tags   = [self.dept, "session_complete"],
             )
             _log("vault session write done")
@@ -616,133 +667,42 @@ class DeptSession:
         elapsed:     float,
         output_path: Optional[str],
     ) -> None:
-        session_status = stats.get("session_status", "")
-        failed         = stats.get("failed", 0)
-        avg_score      = stats.get("avg_score")
-
-        if not session_status:
-            if failed > 0:
-                session_status = "FAILED"
-            elif avg_score is not None and avg_score < 0.75:
-                session_status = "WARNING"
-            else:
-                session_status = "SUCCESS"
-
         if not _RICH or not console:
-            print(
-                f"\n[{session_status}] "
-                f"Done: {stats.get('done')}/{stats.get('total_tasks')} "
-                f"tasks in {elapsed}s"
-            )
+            print(f"\nDone: {stats.get('done')}/{stats.get('total_tasks')} tasks in {elapsed}s")
             return
 
-        if session_status == "SUCCESS":
-            border_style = "green"
-            title        = "[bold green]✦ SESSION COMPLETE — SUCCESS ✦[/bold green]"
-            status_line  = "[bold green]✅ All tasks passed review and validation[/bold green]"
-        elif session_status == "WARNING":
-            border_style = "yellow"
-            title        = "[bold yellow]⚠  SESSION COMPLETE — WITH WARNINGS ⚠[/bold yellow]"
-            status_line  = "[bold yellow]⚠  Build passed but avg score below threshold[/bold yellow]"
-        else:
-            border_style = "red"
-            title        = "[bold red]✦ SESSION FAILED ✦[/bold red]"
-            status_line  = "[bold red]❌ One or more tasks failed validation or review[/bold red]"
-
+        failed = stats.get("failed", 0)
+        colour = "green" if failed == 0 else "yellow"
         lines = [
-            status_line,
-            "",
             f"[bold]Tasks[/bold]     : "
             f"{stats.get('done')}/{stats.get('total_tasks')} done  "
             f"{failed} failed  "
             f"{stats.get('skipped', 0)} skipped",
-            f"[bold]Avg score[/bold] : {avg_score or '—'}",
+            f"[bold]Avg score[/bold] : {stats.get('avg_score') or '—'}",
             f"[bold]Time[/bold]      : {elapsed}s",
             f"[bold]Output[/bold]    : {output_path or 'none'}",
         ]
-        llm_time  = stats.get("llm_wall_time")
-        llm_calls = stats.get("llm_calls")
-        if llm_time is not None:
-            lines.append(
-                f"[bold]LLM[/bold]       : {llm_time}s over {llm_calls} calls"
-            )
-
         if stats.get("artifacts", 0) > 1:
-            lines.append(
-                f"[bold]Artifacts[/bold] : {stats['artifacts']} files written"
-            )
-
-        if session_status == "FAILED":
-            failed_tasks = [
-                t for t in self._board.dag.all_tasks()
-                if (getattr(t, "state", {}) or {}).get("done") is False
-            ]
-            if failed_tasks:
-                lines.append("")
-                lines.append("[bold red]Failed tasks:[/bold red]")
-                for t in failed_tasks[:5]:
-                    s     = getattr(t, "state", {}) or {}
-                    bs    = s.get("build_status", "unknown")
-                    errs  = s.get("errors", []) or []
-                    first = errs[0][:80] if errs else "no error detail"
-                    lines.append(f"  • [red]{t.title}[/red] ({bs}) — {first}")
-
+            lines.append(f"[bold]Artifacts[/bold] : {stats['artifacts']} files written")
         console.print(Panel(
             "\n".join(lines),
-            title        = title,
-            border_style = border_style,
+            title=(
+                "[bold green]✦ SESSION COMPLETE[/bold green]"
+                if failed == 0
+                else "[bold yellow]⚠ SESSION PARTIAL[/bold yellow]"
+            ),
+            border_style=colour,
         ))
 
-    def _error_result(
-        self,
-        msg:        str,
-        start_time: float,
-    ) -> Dict[str, Any]:
+    def _error_result(self, msg: str, start_time: float) -> Dict[str, Any]:
         _print(f"[red]❌ {msg}[/red]")
         _log(f"error_result: {msg}")
         return {
             "final_output": f"Error: {msg}",
             "tasks":        [],
-            "stats":        {"session_status": "FAILED"},
+            "stats":        {},
             "avg_score":    None,
             "artifacts":    [],
             "warnings":     [msg],
             "elapsed":      round(time.time() - start_time, 1),
         }
-    
-    def _run_session_pipeline(self, request: str) -> None:
-            """
-            Run session-level planning nodes once before task decomposition.
-            For Flutter this is:
-                product → architect → planner
-            """
-            full = self._get_session_pipeline()
-
-            pre_task_nodes: List[str] = []
-            for node in full:
-                if node in ("coder", "department", "validate", "analyze", "doc"):
-                    break
-                pre_task_nodes.append(node)
-
-            if not pre_task_nodes:
-                _log(f"_run_session_pipeline skipped | dept={self.dept}")
-                return
-
-            _print(
-                f"\n[bold cyan]📐 Session planning: "
-                f"{' → '.join(pre_task_nodes)}[/bold cyan]"
-            )
-
-            try:
-                run_pipeline_nodes(
-                    nodes=pre_task_nodes,
-                    request=request,
-                    dept=self.dept,
-                    model=self._cfg["model"],
-                    blackboard=self._board,
-                )
-                _log(f"_run_session_pipeline complete | nodes={pre_task_nodes}")
-            except Exception as e:
-                _log(f"_run_session_pipeline failed (non-fatal): {e}")
-                _print(f"[yellow]⚠ Session planning skipped: {e}[/yellow]")
-

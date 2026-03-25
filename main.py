@@ -322,7 +322,7 @@ def run_auto_detect(
     auto:    bool = False,
 ) -> dict:
     try:
-        from project_detector              import analyze_request
+        from core.project_detector              import analyze_request
         from meta_orchestrator.langgraph_engine import get_graph_for_nodes
         from meta_orchestrator.state       import make_initial_state
         from core.config                   import OUTPUT_BASE_DIR

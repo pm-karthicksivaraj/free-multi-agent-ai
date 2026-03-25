@@ -559,21 +559,19 @@ def _split_flutter_task(task: dict, required_files: List[str]) -> List[dict]:
     return [infra_task, feature_task]
 
 
-# ══════════════════════════════════════════════════════════════
-# MAIN NODE
-# ══════════════════════════════════════════════════════════════
-
 def planner_node(state: Dict[str, Any]) -> dict:
     """
     LangGraph node: generates architecture plan + API contract + PRD.
 
     Outputs injected into state for downstream nodes:
-      plan           → coder_node prompt context
-      api_contract   → coder_node strict implementation spec
-      prd            → marketing_node product context
-      checklist      → coder_node quality gate + marketing features
-      required_files → preflight check_required_files()
+      plan             → coder_node prompt context
+      api_contract     → coder_node strict implementation spec
+      prd              → marketing_node product context
+      checklist        → coder_node quality gate + marketing features
+      required_files   → preflight check_required_files()
       detected_locales → coder_node ARB generation
+      project_mode     → downstream nodes know new vs existing
+      scaffold_manifest / project_context → project-aware planning
     """
     # FIX C2: agent_name must be set before any import that could fail
     cfg        = state.get("agent_config")
@@ -586,7 +584,6 @@ def planner_node(state: Dict[str, Any]) -> dict:
         _local_release = _release_agent_slot  # use the module-level no-op fallback
 
     # FIX C1: pre-initialise variables that the except block references
-    # so it can never raise NameError even if assignments below throw.
     persona   = None
     prog      = NodeProgress("planner", "fallback")
     iteration = int(state.get("iteration", 0))
@@ -609,6 +606,11 @@ def planner_node(state: Dict[str, Any]) -> dict:
         complexity      = state.get("complexity", "simple")
         target_audience = state.get("target_audience", "general users")
         platform        = state.get("platform", "iOS + Android")
+
+        # >>> PROJECT MODE: read new fields from state
+        project_mode      = state.get("project_mode", "new")  # "new" or "existing"
+        scaffold_manifest = state.get("scaffold_manifest")    # from scaffold_node
+        project_context   = state.get("project_context")      # from project_reader_node
 
         # FIX C5: extract explicit package name from request FIRST
         pkg_name = (
@@ -644,7 +646,7 @@ def planner_node(state: Dict[str, Any]) -> dict:
         _log(
             f"planner_node START | iter={iteration} pkg={pkg_name} "
             f"framework={framework} complexity={complexity} domain={domain_key} "
-            f"locales={detected_locales}"
+            f"locales={detected_locales} project_mode={project_mode}"
         )
 
         try:
@@ -668,6 +670,20 @@ def planner_node(state: Dict[str, Any]) -> dict:
                     f"  Include l10n.yaml and set generate: true in pubspec.yaml.\n\n"
                 )
 
+            # >>> PROJECT MODE: build extra context string
+            project_mode_block_lines = [
+                f"PROJECT_MODE: {project_mode}",
+            ]
+            if scaffold_manifest:
+                project_mode_block_lines.append(
+                    f"SCAFFOLD_MANIFEST (for new project): {scaffold_manifest}"
+                )
+            if project_context:
+                project_mode_block_lines.append(
+                    f"EXISTING_PROJECT_CONTEXT (for existing codebase): {project_context}"
+                )
+            project_mode_block = "\n".join(project_mode_block_lines) + "\n\n"
+
             prompt = (
                 f"You are a senior {framework} architect and product designer.\n"
                 "Produce a complete architecture plan, strict API contract, and PRD.\n"
@@ -680,7 +696,10 @@ def planner_node(state: Dict[str, Any]) -> dict:
                 f"Language        : {language}\n"
                 f"Platform        : {platform}\n"
                 f"Target audience : {target_audience}\n"
-                f"Complexity      : {complexity}\n\n"
+                f"Complexity      : {complexity}\n"
+                f"Project mode    : {project_mode}\n"
+                f"Project path    : {project or '(not set)'}\n\n"
+                f"{project_mode_block}"
                 f"REQUEST:\n{request}\n\n"
                 f"{locale_block}"
                 "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
@@ -929,11 +948,15 @@ def planner_node(state: Dict[str, Any]) -> dict:
                             "iteration":           iteration,
                             "build_status":        "plan_rejected",
                             "hitl_approved":       False,
-                            "needs_regeneration":  True,   # FIX L4: explicitly set
+                            "needs_regeneration":  True,
                             "chat_session_id":     chat_session_id,
                             "framework_used":      f"LangGraph/planner (iter {iteration})",
                             "current_agent":       persona.role_id,
                             "current_department":  persona.department,
+                            # >>> PROJECT MODE echo
+                            "project_mode":        project_mode,
+                            "scaffold_manifest":   scaffold_manifest,
+                            "project_context":     project_context,
                         }
                     if edits:
                         user_edit_instructions = edits
@@ -984,6 +1007,11 @@ def planner_node(state: Dict[str, Any]) -> dict:
                 "user_edit_instructions": user_edit_instructions,
                 "current_agent":          persona.role_id,
                 "current_department":     persona.department,
+
+                # >>> PROJECT MODE echo
+                "project_mode":        project_mode,
+                "scaffold_manifest":   scaffold_manifest,
+                "project_context":     project_context,
             }
 
         except Exception as e:
@@ -998,7 +1026,6 @@ def planner_node(state: Dict[str, Any]) -> dict:
                 pass
 
             # FIX C1: persona/iteration/pkg_name are always defined here
-            # because they were pre-initialised above before the try block.
             _persona_role = persona.role_id if persona else "planner"
             _persona_dept = persona.department if persona else "engineering"
 
@@ -1010,7 +1037,7 @@ def planner_node(state: Dict[str, Any]) -> dict:
                 "checklist":           [],
                 "required_files":      [],
                 "detected_locales":    [],
-                "package_name":        pkg_name,          # FIX L2 — always set
+                "package_name":        pkg_name,
                 "errors":              [str(e)],
                 "validation_warnings": [str(e)],
                 "analyze_output":      "",
@@ -1019,11 +1046,15 @@ def planner_node(state: Dict[str, Any]) -> dict:
                 "done":                False,
                 "iteration":           iteration,
                 "build_status":        "planner_error",
-                "needs_regeneration":  False,             # FIX L4
-                "todos_written":       False,             # FIX L3
+                "needs_regeneration":  False,
+                "todos_written":       False,
                 "framework_used":      state.get("framework_used", ""),
                 "current_agent":       _persona_role,
                 "current_department":  _persona_dept,
+                # >>> PROJECT MODE echo on error, too
+                "project_mode":        state.get("project_mode", "new"),
+                "scaffold_manifest":   state.get("scaffold_manifest"),
+                "project_context":     state.get("project_context"),
             }
 
         finally:
