@@ -347,10 +347,13 @@ def parse_and_write_files(
     FIX: placeholder guard added — aligns with tools.py WriteCodeToFile.
     FIX: returns ParseResult instead of bare List[str].
     """
+    print("[parse_and_write_files] start")
     result    = ParseResult()
     min_chars = min_chars or {}
 
     blocks = _match_file_blocks(llm_output)
+    print("[parse_and_write_files] blocks:", len(blocks))
+    
     if not blocks:
         result.reasons["(parser)"] = "No file blocks matched in LLM output"
         return result
@@ -402,3 +405,45 @@ def parse_and_write_files(
             result.reasons[rel] = msg
 
     return result
+
+# --- Compatibility adapters for coder_node v10.0 ---
+
+
+def write_text_atomic(path: str, content: str, encoding: str = "utf-8") -> None:
+    """
+    Simple atomic writer; used as a low-level primitive.
+    """
+    tmp_path = f"{path}.tmp"
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    with open(tmp_path, "w", encoding=encoding) as f:
+        f.write(content)
+    os.replace(tmp_path, path)
+
+
+def read_text(path: str, encoding: str = "utf-8") -> str:
+    """Alias to read_text_file with larger default limit."""
+    return read_text_file(path, limit=1000000)
+
+
+def is_safe_relative_path(rel_path: str) -> bool:
+    """Alias to safe_relpath + traversal guard."""
+    try:
+        _ = safe_join(".", rel_path)
+        return True
+    except ValueError:
+        return False
+
+
+def extract_file_blocks(content: str):
+    """
+    Adapter that exposes _match_file_blocks under a simpler name.
+    """
+    return _match_file_blocks(content)
+
+
+def write_generated_files(project_path: str, content: str):
+    """
+    Adapter that calls parse_and_write_files and returns just written paths.
+    """
+    result = parse_and_write_files(content, project_path)
+    return result.written

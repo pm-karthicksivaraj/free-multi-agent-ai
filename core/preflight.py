@@ -68,9 +68,34 @@ class PreflightResult:
         return "\n".join(lines)
 
 
+# ── Request intent helpers ────────────────────────────────────
+
+def _needs_l10n(request: str) -> bool:
+    """Return True ONLY when the user explicitly requested localisation."""
+    req = (request or "").lower()
+    return any(k in req for k in (
+        "l10n", "localiz", "language support", "i18n", "arb", "intl",
+        "vietnamese", "multilingual", "multi-language", "multi language",
+        "english and viet", "en+vi", "en + vi",
+    ))
+
+
+def _needs_vietnamese(request: str) -> bool:
+    """Return True only when Vietnamese is explicitly requested."""
+    req = (request or "").lower()
+    return any(k in req for k in (
+        "vietnamese", "tiếng việt", "en+vi", "en + vi",
+        "english and viet", "viet",
+    ))
+
+
 # ── Individual checks ─────────────────────────────────────────
 
-def _check_pubspec(root: Path, issues: list[Issue]) -> Optional[dict]:
+def _check_pubspec(
+    root: Path,
+    issues: list[Issue],
+    request: str = "",
+) -> Optional[dict]:
     """Validate pubspec.yaml exists and has required fields."""
     pubspec_path = root / "pubspec.yaml"
     if not pubspec_path.exists():
@@ -92,24 +117,26 @@ def _check_pubspec(root: Path, issues: list[Issue]) -> Optional[dict]:
         ))
         return None
 
-    flutter_section = data.get("flutter", {}) or {}
-    if not flutter_section.get("generate"):
-        issues.append(Issue(
-            Severity.CRITICAL, "GENERATE_TRUE_MISSING",
-            "`generate: true` missing from flutter: section in pubspec.yaml.",
-            file="pubspec.yaml",
-            fix="Add `generate: true` under the `flutter:` key.",
-        ))
+    # generate: true only required when l10n was requested
+    if _needs_l10n(request):
+        flutter_section = data.get("flutter", {}) or {}
+        if not flutter_section.get("generate"):
+            issues.append(Issue(
+                Severity.CRITICAL, "GENERATE_TRUE_MISSING",
+                "`generate: true` missing from flutter: section in pubspec.yaml.",
+                file="pubspec.yaml",
+                fix="Add `generate: true` under the `flutter:` key.",
+            ))
 
-    deps = data.get("dependencies", {}) or {}
-    intl = deps.get("intl")
-    if intl and intl != "any" and isinstance(intl, str) and re.match(r"[\^=]?\d", intl):
-        issues.append(Issue(
-            Severity.WARNING, "INTL_PINNED",
-            f"intl is pinned to '{intl}' — use `intl: any` to avoid version conflicts.",
-            file="pubspec.yaml",
-            fix="Change to `intl: any` in dependencies.",
-        ))
+        deps = data.get("dependencies", {}) or {}
+        intl = deps.get("intl")
+        if intl and intl != "any" and isinstance(intl, str) and re.match(r"[\^=]?\d", intl):
+            issues.append(Issue(
+                Severity.WARNING, "INTL_PINNED",
+                f"intl is pinned to '{intl}' — use `intl: any` to avoid version conflicts.",
+                file="pubspec.yaml",
+                fix="Change to `intl: any` in dependencies.",
+            ))
 
     sdk_env = (data.get("environment") or {}).get("sdk", "")
     if sdk_env and not re.search(r"[<>]", sdk_env):
@@ -122,8 +149,20 @@ def _check_pubspec(root: Path, issues: list[Issue]) -> Optional[dict]:
     return data
 
 
-def _check_l10n(root: Path, pubspec: Optional[dict], issues: list[Issue]) -> None:
-    """Validate l10n.yaml and ARB files."""
+def _check_l10n(
+    root: Path,
+    pubspec: Optional[dict],
+    issues: list[Issue],
+    request: str = "",
+) -> None:
+    """
+    Validate l10n.yaml and ARB files.
+    Skipped entirely when localisation was not requested.
+    app_vi.arb is only checked when Vietnamese was explicitly requested.
+    """
+    if not _needs_l10n(request):
+        return
+
     l10n_path = root / "l10n.yaml"
     if not l10n_path.exists():
         issues.append(Issue(
@@ -146,12 +185,18 @@ def _check_l10n(root: Path, pubspec: Optional[dict], issues: list[Issue]) -> Non
 
     arb_dir_rel = l10n.get("arb-dir", "lib/l10n")
     arb_dir = root / arb_dir_rel
-
     template_arb = l10n.get("template-arb-file", "app_en.arb")
     en_arb = arb_dir / template_arb
-    vi_arb = arb_dir / "app_vi.arb"
 
-    for arb_path, lang in [(en_arb, "EN"), (vi_arb, "VI")]:
+    # Always check app_en.arb when l10n is requested
+    arb_pairs = [(en_arb, "EN")]
+
+    # Only check app_vi.arb when Vietnamese was explicitly requested
+    if _needs_vietnamese(request):
+        vi_arb = arb_dir / "app_vi.arb"
+        arb_pairs.append((vi_arb, "VI"))
+
+    for arb_path, lang in arb_pairs:
         if not arb_path.exists():
             issues.append(Issue(
                 Severity.CRITICAL, f"ARB_{lang}_MISSING",
@@ -241,7 +286,6 @@ def _check_dot_shorthand(root: Path, issues: list[Issue]) -> None:
         (r":\s*\.left\b",       "DOT_SHORTHAND_LEFT",      "Use TextAlign.left"),
         (r":\s*\.right\b",      "DOT_SHORTHAND_RIGHT",     "Use TextAlign.right"),
     ]
-
     compiled = [(re.compile(p), code, fix) for p, code, fix in PATTERNS]
 
     for dart_file in lib_dir.rglob("*.dart"):
@@ -329,7 +373,11 @@ def _check_placeholder_stubs(root: Path, issues: list[Issue]) -> None:
                     break
 
 
-def _check_package_name_consistency(root: Path, pubspec: Optional[dict], issues: list[Issue]) -> None:
+def _check_package_name_consistency(
+    root: Path,
+    pubspec: Optional[dict],
+    issues: list[Issue],
+) -> None:
     """Verify import package names match pubspec.yaml name."""
     if not pubspec:
         return
@@ -376,7 +424,7 @@ def _check_hive_init_order(root: Path, issues: list[Issue]) -> None:
 
     content = main_dart.read_text(encoding="utf-8")
     if "Hive.openBox" in content and "Hive.registerAdapter" in content:
-        open_pos    = content.index("Hive.openBox")
+        open_pos     = content.index("Hive.openBox")
         register_pos = content.index("Hive.registerAdapter")
         if register_pos > open_pos:
             issues.append(Issue(
@@ -412,11 +460,13 @@ def _check_context_mounted(root: Path, issues: list[Issue]) -> None:
             ))
 
 
-# ── Public entry point ─────────────────────────────────────────
+# ── Public entry point ────────────────────────────────────────
 
-def run_preflight(project_dir: str) -> PreflightResult:
+def run_preflight(project_dir: str, request: str = "") -> PreflightResult:
     """
     Run all preflight checks on a Flutter project directory.
+    Pass `request` so l10n and Vietnamese checks are only triggered
+    when the user explicitly asked for them.
     Returns PreflightResult — call .passed to check if safe to proceed.
     """
     root   = Path(project_dir).expanduser().resolve()
@@ -429,8 +479,9 @@ def run_preflight(project_dir: str) -> PreflightResult:
         ))
         return result
 
-    pubspec = _check_pubspec(root, result.issues)
-    _check_l10n(root, pubspec, result.issues)
+    # Thread `request` into every check that needs intent awareness
+    pubspec = _check_pubspec(root, result.issues, request=request)
+    _check_l10n(root, pubspec, result.issues, request=request)
     _check_hive_models(root, result.issues)
     _check_dot_shorthand(root, result.issues)
     _check_deprecated_apis(root, result.issues)

@@ -193,6 +193,79 @@ def call_llm_for_role(
         
         raise
 
+# --- Compatibility wrappers for coder_node v10.0 and higher-level callers ---
+
+
+def call_model(
+    role: str,
+    prompt: str,
+    system: str = "",
+    temperature: float = 0.7,
+    max_tokens: int = 4096,
+    timeout: int = DEFAULT_TIMEOUT,
+    show_progress: bool = True,
+):
+    """
+    Generic LLM call wrapper used by higher-level nodes.
+
+    Delegates to call_llm_for_role, which is the real implementation.
+    """
+    return call_llm_for_role(
+        role=role,
+        prompt=prompt,
+        system=system,
+        temperature=temperature,
+        max_tokens=max_tokens,
+        timeout=timeout,
+        show_progress=show_progress,
+    )
+
+
+def call_llm(
+    role: str,
+    prompt: str,
+    system: str = "",
+    temperature: float = 0.7,
+    max_tokens: int = 4096,
+    timeout: int = DEFAULT_TIMEOUT,
+    show_progress: bool = True,
+):
+    """
+    Alias for call_model for compatibility.
+    """
+    return call_model(
+        role=role,
+        prompt=prompt,
+        system=system,
+        temperature=temperature,
+        max_tokens=max_tokens,
+        timeout=timeout,
+        show_progress=show_progress,
+    )
+
+
+def call_ollama(
+    role: str,
+    prompt: str,
+    system: str = "",
+    temperature: float = 0.7,
+    max_tokens: int = 4096,
+    timeout: int = DEFAULT_TIMEOUT,
+    show_progress: bool = True,
+):
+    """
+    Alias for call_model; kept for callers that explicitly think in terms of
+    Ollama backend.
+    """
+    return call_model(
+        role=role,
+        prompt=prompt,
+        system=system,
+        temperature=temperature,
+        max_tokens=max_tokens,
+        timeout=timeout,
+        show_progress=show_progress,
+    )
 
 # ── Export all available functions and variables ──
 __all__ = [
@@ -200,6 +273,9 @@ __all__ = [
     "get_model_name",
     "get_ollama_model",
     "call_llm_for_role",
+    "call_model",
+    "call_llm",
+    "call_ollama",
     "OllamaLLM",
     "get_ollama_llm",
     "DEFAULT_TIMEOUT",

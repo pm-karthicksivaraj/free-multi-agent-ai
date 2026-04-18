@@ -150,6 +150,7 @@ def run_pipeline(
     skip_preflight: bool = False,
     force:          bool = False,
     timeout_per_stage: int = 300,
+    request:           str = "",          # ← ADD THIS
 ) -> PipelineResult:
     """
     Run the full Flutter build pipeline (or a subset of stages).
@@ -168,7 +169,7 @@ def run_pipeline(
 
     # ── Preflight static checks ───────────────────────────────
     if not skip_preflight:
-        pf = run_preflight(project_dir)
+        pf = run_preflight(project_dir, request=request)   # ← ADD request=request
         result.preflight = pf
         log.info(pf.summary())
         if not pf.passed:

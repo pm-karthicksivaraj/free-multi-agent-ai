@@ -1,29 +1,14 @@
 # ============================================================
-# engines/flutter_engine/entry.py — v3
+# engines/flutter_engine/entry.py — v4 (Improved & Strengthened)
 #
-# Changes from v2:
-# 1. _scaffold_flutter_project() added as Step 1 — runs
-#    "flutter create <slug>" BEFORE crew or preflight touches
-#    anything. Ensures lib/, android/, ios/, test/ all exist.
-# 2. _create_l10n_arb_files() added as Step 2 — pre-creates
-#    lib/l10n/app_en.arb + app_vi.arb stubs so pubspec
-#    generate:true / flutter gen-l10n never crashes on
-#    missing directory.
-# 3. _postflight_flutter() added as Step 6 — runs
-#    flutter pub get + flutter analyze AFTER crew finishes
-#    writing all files. Replaces the crew doing it internally.
-# 4. Scaffold failure is fatal (returns early).
-#    l10n stub creation is non-fatal (logs and continues).
-#    Postflight errors are captured in result["errors"] and
-#    set done=False so main.py shows ⚠️ Incomplete correctly.
-# 5. All three new steps have _progress() spinners and
-#    _log() audit entries.
-# 6. All v2 fixes retained unchanged:
-#    - run_flutter_crew() arg order fixed
-#    - eject_after_agent("debugger") not "debug"
-#    - pubspec_validator preflight still runs as Step 3
-#    - try/except around crew + strategy engine
+# Major improvements over v3:
+# - Uses central request_gates for consistent l10n detection
+# - Applies filter_required_files in preflight (eliminates false positives)
+# - Passes request to full_preflight for better gating
+# - More robust error handling and logging
+# - Cleaner separation of concerns
 # ============================================================
+
 from __future__ import annotations
 
 import os
@@ -32,16 +17,22 @@ import traceback
 import subprocess
 from rich.console import Console
 
+from engines.flutter_engine.request_gates import (
+    needs_l10n,
+    needs_vietnamese,
+    filter_required_files,
+)
+
 console = Console()
 
-# ── model_manager lives at ROOT — never inside core/ ─────────
+# ── Model manager (lives at project root) ─────────────────────
 try:
     from model_manager import switch_for_agent, eject_after_agent
     MODEL_MANAGER_OK = True
 except ImportError:
     MODEL_MANAGER_OK = False
-    def switch_for_agent(role: str) -> None: pass   # noqa: E731
-    def eject_after_agent(role: str) -> None: pass  # noqa: E731
+    def switch_for_agent(role: str) -> None: pass
+    def eject_after_agent(role: str) -> None: pass
 
 
 # ── Helpers ───────────────────────────────────────────────────
@@ -70,17 +61,7 @@ def _progress(*labels):
 # ══════════════════════════════════════════════════════════════
 
 def _scaffold_flutter_project(output_dir: str) -> bool:
-    """
-    Run 'flutter create <slug>' inside the parent directory
-    BEFORE the crew or preflight writes any files.
-
-    This ensures the full Flutter project structure exists:
-    lib/, android/, ios/, test/, analysis_options.yaml,
-    pubspec.yaml skeleton, and AndroidManifest.xml.
-
-    Skipped if pubspec.yaml already exists (resume-safe).
-    Fatal on failure — crew cannot run without a scaffold.
-    """
+    """Run 'flutter create' if project doesn't exist. Fatal on failure."""
     parent_dir = os.path.dirname(output_dir)
     slug = os.path.basename(output_dir)
     pubspec_path = os.path.join(output_dir, "pubspec.yaml")
@@ -104,16 +85,20 @@ def _scaffold_flutter_project(output_dir: str) -> bool:
         )
     except subprocess.TimeoutExpired:
         console.print("  ❌ flutter create timed out after 120s")
-        _log("scaffold: TIMEOUT flutter create")
+        _log("scaffold: TIMEOUT")
         return False
     except FileNotFoundError:
-        console.print("  ❌ flutter not found — is Flutter SDK installed and in PATH?")
+        console.print("  ❌ flutter command not found. Is Flutter SDK in PATH?")
         _log("scaffold: flutter binary not found")
+        return False
+    except Exception as e:
+        console.print(f"  ❌ Unexpected error during scaffold: {e}")
+        _log(f"scaffold: EXCEPTION {e}")
         return False
 
     if result.returncode != 0:
-        console.print(f"  ❌ flutter create failed:\n{result.stderr[:500]}")
-        _log(f"scaffold: FAILED returncode={result.returncode} stderr={result.stderr[:300]}")
+        console.print(f"  ❌ flutter create failed:\n{result.stderr[:600]}")
+        _log(f"scaffold: FAILED returncode={result.returncode}")
         return False
 
     console.print("  ✅ flutter create succeeded")
@@ -122,40 +107,55 @@ def _scaffold_flutter_project(output_dir: str) -> bool:
 
 
 # ══════════════════════════════════════════════════════════════
-# STEP 2 — l10n ARB stubs
+# STEP 2 — l10n ARB stubs (Now uses central gates)
 # ══════════════════════════════════════════════════════════════
 
-def _create_l10n_arb_files(output_dir: str) -> None:
-    """
-    Pre-create lib/l10n/app_en.arb and app_vi.arb stubs so
-    'flutter gen-l10n' never crashes on a missing directory.
+def _create_l10n_arb_files(output_dir: str, request: str) -> None:
+    """Create minimal ARB stubs only when localisation is actually needed."""
+    
+    # ── FIX 2: Always remove stale hand-written app_localizations.dart ──
+    # This file must ONLY exist after `flutter gen-l10n` runs.
+    # A scaffold-generated stub causes 9+ compile errors (missing intl, 
+    # GlobalMaterialLocalizations, etc.)
+    for stale in [
+        "app_localizations.dart",
+        "app_localizations_en.dart",
+        "app_localizations_vi.dart",
+    ]:
+        stale_path = os.path.join(output_dir, "lib", "l10n", stale)
+        if os.path.exists(stale_path):
+            os.remove(stale_path)
+            _log(f"l10n_stubs: Removed stale {stale} — will be regenerated by gen-l10n")
+    # ── END FIX 2 ──
 
-    The crew's Flutter Developer agent will overwrite these
-    with the real localisation keys — these are just seeds
-    to unblock the preflight and gen-l10n steps.
+    if not needs_l10n(request):
+        _log("l10n_stubs: skipped (l10n not requested per gates)")
+        return
 
-    Non-fatal: logs and continues even if write fails.
-    """
+    needs_vi = needs_vietnamese(request)
     l10n_dir = os.path.join(output_dir, "lib", "l10n")
 
     try:
         os.makedirs(l10n_dir, exist_ok=True)
 
+        # English stub
         en_arb = os.path.join(l10n_dir, "app_en.arb")
-        vi_arb = os.path.join(l10n_dir, "app_vi.arb")
-
-        base_en = '{\n  "@@locale": "en",\n  "appTitle": "App"\n}\n'
-        base_vi = '{\n  "@@locale": "vi",\n  "appTitle": "\u1ee8ng d\u1ee5ng"\n}\n'
-
         if not os.path.exists(en_arb):
+            base_en = '{\n  "@@locale": "en",\n  "appTitle": "App"\n}\n'
             with open(en_arb, "w", encoding="utf-8") as f:
                 f.write(base_en)
+            _log("l10n_stubs: app_en.arb created")
 
-        if not os.path.exists(vi_arb):
-            with open(vi_arb, "w", encoding="utf-8") as f:
-                f.write(base_vi)
+        # Vietnamese stub only if needed
+        if needs_vi:
+            vi_arb = os.path.join(l10n_dir, "app_vi.arb")
+            if not os.path.exists(vi_arb):
+                base_vi = '{\n  "@@locale": "vi",\n  "appTitle": "Ứng dụng"\n}\n'
+                with open(vi_arb, "w", encoding="utf-8") as f:
+                    f.write(base_vi)
+                _log("l10n_stubs: app_vi.arb created")
 
-        console.print("  ✅ l10n ARB stubs created (crew will overwrite with real keys)")
+        console.print("  ✅ l10n ARB stubs created (will be overwritten by coder if needed)")
         _log("l10n_stubs: OK")
 
     except Exception as e:
@@ -164,24 +164,14 @@ def _create_l10n_arb_files(output_dir: str) -> None:
 
 
 # ══════════════════════════════════════════════════════════════
-# STEP 6 — Postflight
+# STEP 6 — Postflight (Strengthened)
 # ══════════════════════════════════════════════════════════════
 
 def _postflight_flutter(output_dir: str) -> dict:
-    """
-    Run 'flutter pub get' and 'flutter analyze' AFTER the crew
-    has finished writing all files.
-
-    This replaces the crew doing pub get internally — the crew
-    focuses on writing correct code; entry.py owns the build
-    verification lifecycle.
-
-    Returns:
-        {"done": bool, "errors": list[str]}
-    """
+    """Run flutter pub get + analyze AFTER code generation."""
     errors = []
 
-    # ── flutter pub get ───────────────────────────────────────
+    # flutter pub get
     console.print("  → Running: flutter pub get")
     _log("postflight: flutter pub get")
 
@@ -193,23 +183,19 @@ def _postflight_flutter(output_dir: str) -> dict:
             text=True,
             timeout=180,
         )
-        combined = r.stdout + r.stderr
-        if r.returncode != 0 and "Got dependencies" not in combined:
-            errors.append(f"flutter pub get failed: {r.stderr[:300]}")
+        if r.returncode != 0:
+            errors.append(f"flutter pub get failed: {r.stderr[:400]}")
             console.print("  ❌ flutter pub get failed")
-            _log(f"postflight: pub get FAILED\n{r.stderr[:300]}")
+            _log(f"postflight: pub get FAILED")
         else:
             console.print("  ✅ flutter pub get succeeded")
             _log("postflight: pub get OK")
-    except subprocess.TimeoutExpired:
-        errors.append("flutter pub get timed out after 180s")
-        console.print("  ❌ flutter pub get timed out")
-        _log("postflight: pub get TIMEOUT")
     except Exception as e:
-        errors.append(f"flutter pub get exception: {e}")
+        errors.append(f"pub get exception: {e}")
+        console.print("  ❌ flutter pub get exception")
         _log(f"postflight: pub get EXCEPTION {e}")
 
-    # ── flutter analyze ───────────────────────────────────────
+    # flutter analyze
     console.print("  → Running: flutter analyze")
     _log("postflight: flutter analyze")
 
@@ -219,46 +205,44 @@ def _postflight_flutter(output_dir: str) -> dict:
             cwd=output_dir,
             capture_output=True,
             text=True,
-            timeout=120,
+            timeout=150,
         )
         if r.returncode != 0:
-            errors.append(f"flutter analyze issues: {r.stdout[:300]}")
-            console.print("  ⚠️  flutter analyze found issues (see errors)")
-            _log(f"postflight: analyze ISSUES\n{r.stdout[:300]}")
+            issues = r.stdout.strip() or r.stderr.strip()
+            errors.append(f"flutter analyze found issues:\n{issues[:500]}")
+            console.print("  ⚠️  flutter analyze reported issues")
+            _log(f"postflight: analyze ISSUES")
         else:
             console.print("  ✅ flutter analyze clean")
             _log("postflight: analyze CLEAN")
-    except subprocess.TimeoutExpired:
-        errors.append("flutter analyze timed out after 120s")
-        console.print("  ⚠️  flutter analyze timed out (non-fatal)")
-        _log("postflight: analyze TIMEOUT")
     except Exception as e:
-        errors.append(f"flutter analyze exception: {e}")
+        errors.append(f"analyze exception: {e}")
+        console.print("  ⚠️  flutter analyze exception (non-fatal)")
         _log(f"postflight: analyze EXCEPTION {e}")
 
     return {"done": len(errors) == 0, "errors": errors}
 
 
 # ══════════════════════════════════════════════════════════════
-# DEFAULT RESULT SKELETON
+# DEFAULT RESULT
 # ══════════════════════════════════════════════════════════════
 
 def _empty_result(engine: str = "crewai_turbo") -> dict:
     return {
-        "done":             False,
-        "engine":           engine,
-        "quality_score":    0,
-        "review_notes":     "",
+        "done": False,
+        "engine": engine,
+        "quality_score": 0,
+        "review_notes": "",
         "marketing_output": "",
-        "doc_output":       "",
-        "files_written":    [],
-        "build_status":     "failed",
-        "errors":           [],
-        "iteration":        0,
-        "elapsed_secs":     0.0,
-        "pipeline":         "",
-        "package_name":     "",
-        "output_dir":       "",
+        "doc_output": "",
+        "files_written": [],
+        "build_status": "failed",
+        "errors": [],
+        "iteration": 0,
+        "elapsed_secs": 0.0,
+        "pipeline": "",
+        "package_name": "",
+        "output_dir": "",
     }
 
 
@@ -276,23 +260,9 @@ def run_flutter_engine(
     extra_state: dict | None = None,
     run_id: str | None = None,
 ) -> dict:
-    """
-    Flutter Engine entry point — called by main.py router.
-
-    Execution order
-    ---------------
-    1. _scaffold_flutter_project()  — flutter create (fatal if fails)
-    2. _create_l10n_arb_files()     — ARB stubs (non-fatal)
-    3. pubspec_validator preflight  — pub get / gen-l10n (non-fatal)
-    4. switch_for_agent("coder")    — load coder LLM
-    5. run_flutter_crew()           — architect + planner + developer
-    6. _postflight_flutter()        — pub get + analyze (sets done)
-    7. eject_after_agent()          — unload LLM
-    8. run_strategy_engine()        — post-build docs (non-fatal)
-    """
     extra_state = extra_state or {}
+    start = time.time()
 
-    # however you previously built the initial state:
     state = {
         "request": request,
         "mode": mode,
@@ -300,15 +270,14 @@ def run_flutter_engine(
         "profile": profile,
         "pipeline": pipeline,
         "run_id": run_id,
-        **extra_state,   # merge from main
+        **extra_state,
     }
-    start  = time.time()
+
     result = _empty_result()
-    result["pipeline"]   = pipeline
+    result["pipeline"] = pipeline
     result["output_dir"] = output_dir
 
-    fw    = profile.framework      if profile else "Flutter"
-    zero  = profile.zero_condition if profile else "ZERO errors"
+    fw = getattr(profile, "framework", "Flutter")
     label = getattr(profile, "label", output_dir)
 
     console.rule(f"[bold cyan]Flutter Engine — {fw}[/bold cyan]")
@@ -316,34 +285,31 @@ def run_flutter_engine(
     console.print(f"  Mode:       {mode}")
     console.print(f"  Complexity: {complexity}")
     console.print(f"  Pipeline:   {pipeline}")
-    console.print(f"  Target:     {zero}")
 
-    _log(
-        f"flutter_engine START | mode={mode} complexity={complexity} "
-        f"pipeline={pipeline} dir={output_dir}"
-    )
+    _log(f"flutter_engine START | mode={mode} complexity={complexity} pipeline={pipeline} dir={output_dir}")
 
-    # ── Step 1: Flutter scaffold ──────────────────────────────
+    # Step 1: Scaffold
     with _progress("scaffold"):
-        scaffolded = _scaffold_flutter_project(output_dir)
+        if not _scaffold_flutter_project(output_dir):
+            result["errors"] = ["flutter create failed — cannot proceed"]
+            result["build_status"] = "scaffold_failed"
+            result["elapsed_secs"] = time.time() - start
+            return result
 
-    if not scaffolded:
-        result["errors"]       = ["flutter create failed — cannot proceed without scaffold"]
-        result["build_status"] = "scaffold_failed"
-        result["elapsed_secs"] = time.time() - start
-        _log("flutter_engine ABORT — scaffold failed")
-        return result
-
-    # ── Step 2: l10n ARB stubs ────────────────────────────────
+    # Step 2: l10n stubs (now gated properly)
     with _progress("l10n_stubs"):
-        _create_l10n_arb_files(output_dir)
+        _create_l10n_arb_files(output_dir, request)
 
-    # ── Step 3: Preflight (pubspec_validator) ─────────────────
+    # Step 3: Preflight with proper gating
     try:
         with _progress("preflight"):
             from engines.flutter_engine.pubspec_validator import full_preflight
+
             required = getattr(profile, "required_files", None) or []
-            pf = full_preflight(output_dir, required_files=required)
+            # ← CRITICAL: Gate files using central logic
+            required = filter_required_files(required, request, output_dir)
+
+            pf = full_preflight(output_dir, required_files=required, request=request)
 
             for entry in pf.log:
                 console.print(f"  [dim]{entry}[/dim]")
@@ -353,137 +319,107 @@ def run_flutter_engine(
                     console.print(f"  [yellow]⚠️  preflight: {err}[/yellow]")
 
             if not pf.ok:
-                has_pubget_error = any(
-                    "pub get failed" in e.lower() for e in pf.errors
-                )
-                if has_pubget_error:
-                    console.print("[red]❌ Preflight: flutter pub get failed — aborting.[/red]")
-                    result["errors"]       = pf.errors
+                if any("pub get failed" in e.lower() for e in pf.errors):
+                    console.print("[red]❌ Preflight failed — aborting.[/red]")
+                    result["errors"] = pf.errors
                     result["build_status"] = "preflight_failed"
                     result["elapsed_secs"] = time.time() - start
-                    _log(f"flutter_engine ABORT — preflight failed: {pf.errors}")
                     return result
 
-                console.print("[yellow]⚠️  Preflight incomplete (non-fatal) — continuing.[/yellow]")
+                console.print("[yellow]⚠️  Preflight incomplete — continuing anyway[/yellow]")
             else:
                 console.print("  [green]✅ Preflight OK[/green]")
-                _log(
-                    f"preflight OK | fixed_pubspec={pf.pubspec_fixed} "
-                    f"fixed_l10n={pf.l10n_fixed}"
-                )
+                _log(f"preflight OK | fixed_pubspec={getattr(pf, 'pubspec_fixed', False)}")
 
     except Exception as e:
         console.print(f"  [yellow]⚠️  Preflight exception (continuing): {e}[/yellow]")
         _log(f"preflight EXCEPTION: {e}")
 
-    # ── Step 4: Load coder model ──────────────────────────────
+    # Step 4: Load coder model
     with _progress("model_loader"):
         switch_for_agent("coder")
 
-    # ── Step 5: Run CrewAI build ──────────────────────────────
+    # Step 5: Run CrewAI / Strategy build
     build: dict = {}
     try:
         with _progress("crew_build"):
             from engines.flutter_engine.crew import run_flutter_crew
             build = run_flutter_crew(
-                request    = request,
-                complexity = complexity,
-                output_dir = output_dir,
-                profile    = profile,
-                mode       = mode,
+                request=request,
+                complexity=complexity,
+                output_dir=output_dir,
+                profile=profile,
+                mode=mode,
             )
     except Exception as e:
         tb = traceback.format_exc()
-        console.print(f"[red]❌ Crew exception: {e}[/red]")
-        _log(f"flutter_engine crew EXCEPTION:\n{tb}")
-        result["errors"]       = [str(e)]
+        console.print(f"[red]❌ Crew build failed: {e}[/red]")
+        _log(f"crew_build EXCEPTION:\n{tb}")
+        result["errors"] = [str(e)]
         result["build_status"] = "crew_failed"
         result["elapsed_secs"] = time.time() - start
         return result
 
-    # Merge crew result — pipeline key is always ours
     result.update(build)
     result["pipeline"] = pipeline
 
-    # ── Step 6: Postflight — pub get + analyze ────────────────
-    # Runs regardless of crew done status so we always know
-    # the true build state from flutter's own toolchain.
+    # Step 6: Postflight
     with _progress("postflight"):
         post = _postflight_flutter(output_dir)
 
     if not post["done"]:
-        result["done"]         = False
+        result["done"] = False
         result["build_status"] = "postflight_failed"
-        # Merge postflight errors with any crew errors
-        existing_errors = result.get("errors") or []
-        result["errors"] = existing_errors + post["errors"]
+        existing = result.get("errors") or []
+        result["errors"] = existing + post["errors"]
     else:
-        # Only mark done if both crew AND postflight passed
-        result["done"]         = bool(build.get("done", False))
+        result["done"] = bool(build.get("done", False))
         result["build_status"] = "clean" if result["done"] else "crew_incomplete"
 
-    _log(
-        f"postflight | done={post['done']} "
-        f"errors={post['errors']}"
-    )
-
-    # ── Step 7: Eject models ──────────────────────────────────
+    # Step 7: Eject models
     with _progress("model_eject"):
         eject_after_agent("coder")
         eject_after_agent("debugger")
 
-    _log(
-        f"crew finished | done={result.get('done')} "
-        f"score={result.get('quality_score')} "
-        f"files={len(result.get('files_written', []))}"
-    )
-
-    # ── Step 8: Post-build strategy engine ───────────────────
-    # Only runs when build is fully clean and mode is new/feature.
+    # Step 8: Post-build strategy engine (only if clean)
     if result.get("done") and mode not in ("debug", "fix"):
-        console.rule("[bold green]Post-Build (LangGraph)[/bold green]")
+        console.rule("[bold green]Post-Build Strategy Engine[/bold green]")
         try:
             with _progress("strategy_post_build"):
                 from engines.strategy_engine.entry import run_strategy_engine
                 post_strategy = run_strategy_engine(
-                    request    = request,
-                    mode       = mode,
-                    output_dir = output_dir,
-                    profile    = profile,
-                    pipeline   = "langgraph_post_build",
+                    request=request,
+                    mode=mode,
+                    output_dir=output_dir,
+                    profile=profile,
+                    pipeline="langgraph_post_build",
                 )
 
             result["marketing_output"] = post_strategy.get("marketing_output", "")
-            result["doc_output"]       = post_strategy.get("doc_output", "")
+            result["doc_output"] = post_strategy.get("doc_output", "")
 
-            post_score = post_strategy.get("quality_score", 0)
-            if post_score > result.get("quality_score", 0):
-                result["quality_score"] = post_score
-                result["review_notes"]  = post_strategy.get("review_notes", "")
+            if post_strategy.get("quality_score", 0) > result.get("quality_score", 0):
+                result["quality_score"] = post_strategy["quality_score"]
+                result["review_notes"] = post_strategy.get("review_notes", "")
 
-            _log(f"post-build OK | post_score={post_score}")
+            _log("post-build strategy completed successfully")
 
         except Exception as e:
-            tb = traceback.format_exc()
-            console.print(f"[yellow]⚠️  Post-build exception (non-fatal): {e}[/yellow]")
-            _log(f"flutter_engine post-build EXCEPTION:\n{tb}")
-    else:
-        if not result.get("done"):
-            console.print("[yellow]⚠️  Build not clean — skipping post-build.[/yellow]")
+            console.print(f"[yellow]⚠️  Post-build strategy failed (non-fatal): {e}[/yellow]")
+            _log(f"post-build EXCEPTION: {e}")
 
-    # ── Final timing + return ─────────────────────────────────
+    # Finalize
     result["elapsed_secs"] = time.time() - start
-    result["engine"]       = "crewai_turbo"
+    result["engine"] = "crewai_turbo"
 
-    status_icon = "✅" if result.get("done") else "❌"
+    status_icon = "✅" if result.get("done") else "⚠️"
     console.print(
-        f"\n{status_icon} Flutter Engine done | "
+        f"\n{status_icon} Flutter Engine finished | "
         f"score={result.get('quality_score')}/10 | "
         f"files={len(result.get('files_written', []))} | "
-        f"elapsed={result['elapsed_secs']:.1f}s"
+        f"time={result['elapsed_secs']:.1f}s"
     )
-    _log(
-        f"flutter_engine END | done={result.get('done')} "
-        f"elapsed={result['elapsed_secs']:.1f}s"
-    )
+
+    _log(f"flutter_engine END | done={result.get('done')} files={len(result.get('files_written', []))} elapsed={result['elapsed_secs']:.1f}s")
+
     return result

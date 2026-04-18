@@ -330,7 +330,7 @@ class FlutterTemplates(BaseTemplates):
             "SECTION 1 — PUBSPEC.YAML\n"
             "  Write COMPLETE pubspec.yaml content:\n"
             "    name, description, version\n"
-            "    environment: sdk: '>=3.0.0 <4.0.0'\n"
+            "    environment: sdk: '>=3.7.0 <4.0.0'\n"
             "    ALL dependencies with exact pub.dev versions\n"
             "    ⚠️  intl: any — NEVER pin intl to specific version\n"
             "    cupertino_icons: ^1.0.8\n"

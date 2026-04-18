@@ -402,6 +402,51 @@ def get_ollama_llm(role: str, **kwargs) -> OllamaLLM:
     return OllamaLLM(model=model, **kwargs)
 
 
+# --- Compatibility wrappers for higher-level callers ---
+
+
+def call_ollama(
+    model: str,
+    prompt: str,
+    system: str = "",
+    temperature: float = 0.7,
+    max_tokens: int = 4096,
+    timeout: int = DEFAULT_TIMEOUT,
+):
+    """
+    Backwards-compatible wrapper so callers can use
+    llm.ollama_client.call_ollama(...).
+    """
+    return ollama_generate(
+        model=model,
+        prompt=prompt,
+        system=system,
+        temperature=temperature,
+        max_tokens=max_tokens,
+        timeout=timeout,
+    )
+
+
+def generate(
+    model: str,
+    prompt: str,
+    system: str = "",
+    temperature: float = 0.7,
+    max_tokens: int = 4096,
+    timeout: int = DEFAULT_TIMEOUT,
+):
+    """
+    Alias for call_ollama; kept for simple generate-style APIs.
+    """
+    return call_ollama(
+        model=model,
+        prompt=prompt,
+        system=system,
+        temperature=temperature,
+        max_tokens=max_tokens,
+        timeout=timeout,
+    )
+
 __all__ = [
     "ollama_list_models",
     "ollama_generate",
@@ -415,4 +460,6 @@ __all__ = [
     "OllamaModel",
     "OllamaResponse",
     "DEFAULT_TIMEOUT",
+    "call_ollama",
+    "generate",
 ]

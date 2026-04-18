@@ -97,7 +97,7 @@ def _pubspec_template(package_name: str, extra_deps: list[str] | None = None) ->
         "publish_to: 'none'\n"
         "version: 1.0.0+1\n\n"
         "environment:\n"
-        "  sdk: '>=3.0.0 <4.0.0'\n\n"
+        "  sdk: '>=3.7.0 <4.0.0'\n\n"
         "dependencies:\n"
         "  flutter:\n"
         "    sdk: flutter\n"

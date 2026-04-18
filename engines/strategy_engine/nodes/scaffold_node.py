@@ -205,14 +205,32 @@ def _scaffold_flutter(project_path: str, pkg_name: str, state: Dict) -> Dict:
         if not ok_dev:
             notes.append(f"pub add --dev failed (non-fatal): {out_dev[:200]}")
 
+        # Optional l10n scaffold — only when explicitly requested
     if _needs_l10n(req):
-        _write_file(project_path, "l10n.yaml",
-            "arb-dir: lib/l10n\n"
-            "template-arb-file: app_en.arb\n"
-            "output-localization-file: app_localizations.dart\n",
-        )
-        os.makedirs(os.path.join(project_path, "lib", "l10n"), exist_ok=True)
-        _write_file(project_path, "lib/l10n/app_en.arb", '{\n  "@@locale": "en"\n}\n')
+        l10n_yaml_path = os.path.join(project_path, "l10n.yaml")
+        arb_dir        = os.path.join(project_path, "lib", "l10n")
+        arb_path       = os.path.join(arb_dir, "app_en.arb")
+        os.makedirs(arb_dir, exist_ok=True)
+
+        if not os.path.exists(l10n_yaml_path):
+            _write_file(
+                project_path,
+                "l10n.yaml",
+                "arb-dir: lib/l10n\n"
+                "template-arb-file: app_en.arb\n"
+                "output-localization-file: app_localizations.dart\n",
+            )
+        if not os.path.exists(arb_path):
+            _write_file(
+                arb_path,
+                '{\n'
+                '  "@@locale": "en",\n'
+                f'  "appTitle": "{pkg_name}",\n'
+                '  "@appTitle": {\n'
+                '    "description": "The application title"\n'
+                '  }\n'
+                '}\n',
+            )
         commands_run.append("wrote l10n.yaml + lib/l10n/app_en.arb")
 
     return {"ok": True, "commands_run": commands_run, "notes": notes}

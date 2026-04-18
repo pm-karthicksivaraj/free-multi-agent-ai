@@ -296,3 +296,27 @@ def select_department_persona(
         system_prompt=final_prompt,
         prompt_sources=sources,
     )
+
+# --- Compatibility shims for coder_node / v10 refactor ---
+
+
+def select_persona(state: dict[str, Any]) -> ResolvedPersona:
+    """
+    Backwards-compatible wrapper.
+
+    For now, just delegates to select_department_persona using the
+    state's primary_department / domain. Later we can add coder-specific
+    logic here if needed.
+    """
+    return select_department_persona(state)
+
+
+def get_persona(persona_id: str) -> Optional[ResolvedPersona]:
+    """
+    Placeholder persona registry lookup.
+
+    At the moment, department personas are resolved from state, not by id.
+    This exists only so callers can import get_persona without errors.
+    """
+    # You can later implement a real lookup by role_id or department.
+    return None

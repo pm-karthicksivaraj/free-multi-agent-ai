@@ -13,12 +13,16 @@
 # ============================================================
 from __future__ import annotations
 
+
 import json
 import os
 import re
 import time
 from datetime import datetime
 from typing import Any, Dict, List, TYPE_CHECKING
+from meta_orchestrator.langgraph_engine import validate_state_keys
+import logging
+log = logging.getLogger(__name__)
 
 # ── Central config (models / agents) ──────────────────────────
 try:
@@ -473,6 +477,12 @@ def intake_node(state: Any) -> dict:
     from core.model_manager import release_agent_slot
     cfg        = state.get("agent_config")
     agent_name = cfg.agent_name if cfg else "intake_agent"
+
+    # NEW: state key audit
+    unknown = validate_state_keys(state)
+    if unknown:
+        log.warning("Unknown state keys detected at intake: %s", unknown)
+
 
     try:
         """
