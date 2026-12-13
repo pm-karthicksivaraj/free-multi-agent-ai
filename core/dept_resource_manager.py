@@ -75,6 +75,10 @@ class DeptResourceManager:
         self._total_tasks_run: int          = 0
         self._total_tasks_ok:  int          = 0
         self._total_tasks_fail: int         = 0
+        # Adaptive: how many DISTINCT models may stay loaded at once.
+        # Default = 1 (the old M1-safe assumption); dept_session raises
+        # this from the ExecutionPolicy on bigger machines.
+        self._max_concurrent_llms = MAX_CONCURRENT_LLMS
 
     # ── RAM status ────────────────────────────────────────────
 
@@ -103,6 +107,16 @@ class DeptResourceManager:
         return self.ram_pct() < RAM_SOFT_LIMIT_PCT
 
     # ── Model slot management ─────────────────────────────────
+
+    def set_max_concurrent_llms(self, count: int) -> None:
+        """
+        Adaptive core hook (core/capability_profile.py): allow more
+        distinct loaded models on machines with enough RAM.
+        Parallel calls to the SAME loaded model were always allowed.
+        """
+        with self._lock:
+            self._max_concurrent_llms = max(1, int(count))
+        _log(f"max_concurrent_llms set to {self._max_concurrent_llms}")
 
     def active_model_count(self) -> int:
         with self._lock:
@@ -152,12 +166,17 @@ class DeptResourceManager:
                      f"— throttling model={model}")
                 self._try_eject_idle()
 
-            # Hard block — too many models loaded
-            elif active >= MAX_CONCURRENT_LLMS and model:
+            # Hard block — too many distinct models loaded. Requests for
+            # a model that is ALREADY loaded share it (that is the cheap
+            # parallelism); only NEW models wait for a free slot.
+            elif (
+                active >= self._max_concurrent_llms
+                and model
+                and model not in self._active_models
+            ):
                 already = list(self._active_models.keys())
-                if model not in already:
-                    _log(f"wait_for_capacity: {active} models active "
-                         f"({already}) — waiting for slot")
+                _log(f"wait_for_capacity: {active} models active "
+                     f"({already}) — waiting for slot")
 
             else:
                 # Soft warn — but allow
